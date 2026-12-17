@@ -532,7 +532,8 @@ class StdImageField(ImageField):
     -   Access thumbnails on model level, no template tags required
     -   Preserves original image
     -   Asynchronous rendering (Celery & Co)
-    -   Multi threading and processing for optimum performance
+    -   Parallel re-rendering (``rendervariations --workers``)
+    -   Per-variation output format (WebP, AVIF, JPEG, PNG)
     -   Restrict accepted image dimensions
     -   Rename files to a standardized name (using a callable upload_to)
 
@@ -557,15 +558,16 @@ class StdImageField(ImageField):
         delete_orphans=False,
         **kwargs,
     ):
-        """
-        Standardized ImageField for Django.
+        """Create a standardized ImageField for Django.
 
         Usage::
 
             StdImageField(
-                upload_to='PATH',
+                upload_to="PATH",
                 variations={
-                    'thumbnail': {"width", "height", "crop", "resample"},
+                    "thumbnail": {"width": 100, "height": 100, "crop": True},
+                    "card": {"width": 640, "format": "AVIF"},
+                    "large": (1920, None),
                 },
                 delete_orphans=True,
             )
@@ -575,10 +577,31 @@ class StdImageField(ImageField):
                 Different size variations of the image. When omitted, the project's
                 ``settings.STDIMAGE_DEFAULT_VARIATIONS`` is used, or the built-in
                 defaults when that setting is not defined. Pass ``{}`` for none.
+                A variation is a ``(width, height, crop, kwargs)`` tuple or a dict
+                with the keys:
+
+                -   ``width``, ``height`` (int or ``None`` for "unconstrained")
+                -   ``crop`` (bool, default ``False``)
+                -   ``resample`` (a ``PIL.Image.Resampling``, default ``LANCZOS``)
+                -   ``format`` (optional: ``"WEBP"``, ``"AVIF"``, ``"JPEG"`` or
+                    ``"PNG"``, case insensitive) sets the encoder, its default
+                    options and the file extension. Without it variations are WebP
+                    files with a ``.webp`` extension, as before.
+                -   ``sharpen`` (optional dict with ``radius``, ``percent`` and
+                    ``threshold``) applies an unsharp mask after downscaling.
+                -   ``kwargs`` (dict) extra options for ``Image.save()``; they win
+                    over the format defaults.
+
             render_variations (bool, callable):
                 Boolean or callable that returns a boolean. If True, the built-in
-                image render will be used. The callable gets passed the ``app_name``,
-                ``model``, ``field_name`` and ``pk``. Default: ``True``
+                image render will be used. The callable is called with the keyword
+                arguments ``file_name``, ``variations`` and ``storage`` and must
+                return a bool: ``True`` lets the built-in render run as well.
+                Default: ``True``
+            force_min_size (bool):
+                If ``True``, reject uploads smaller than the largest variation
+                width and height. A missing width or height does not constrain
+                that axis. Default: ``False``
             delete_orphans (bool):
                 If ``True``, files orphaned files will be removed in case a new file
                 is assigned or the field is cleared. This will only remove work for
