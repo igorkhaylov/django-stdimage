@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import warnings
 from io import BytesIO
@@ -14,7 +15,7 @@ from django.db.models.fields.files import (
     ImageFieldFile,
     ImageFileDescriptor,
 )
-from PIL import Image, ImageFile, ImageOps, features
+from PIL import ExifTags, Image, ImageFile, ImageOps, features
 from PIL.Image import Resampling
 
 from .validators import MinSizeValidator
@@ -121,6 +122,41 @@ def _has_alpha(image):
     return image.mode in ("RGBA", "LA", "PA") or (
         image.mode == "P" and "transparency" in image.info
     )
+
+
+def _exif_orientation(image):
+    """Return the EXIF orientation (1-8) without decoding JPEG pixels."""
+    return image.getexif().get(ExifTags.Base.Orientation, 1)
+
+
+def _draft_for_variation(image, variation, orientation):
+    """Let a JPEG decode at a reduced scale that still covers the variation.
+
+    ``exif_transpose()`` loads the image, which cancels any later ``draft()``, so
+    this runs before it, on the stored (not displayed) orientation. The size hint
+    keeps the 2x margin ``Image.thumbnail()`` uses. A no-op for non-JPEG images.
+    """
+    width, height = variation["width"], variation["height"]
+    if not (width or height):
+        return
+    stored_w, stored_h = image.size
+    swap = orientation in (5, 6, 7, 8)
+    display_w, display_h = (stored_h, stored_w) if swap else (stored_w, stored_h)
+    if variation["crop"]:
+        if not (width and height):
+            return
+        ratio = max(width / display_w, height / display_h)
+    else:
+        ratio = min(
+            width / display_w if width else math.inf,
+            height / display_h if height else math.inf,
+        )
+    if ratio >= 0.5:
+        return
+    hint = (math.ceil(display_w * ratio * 2), math.ceil(display_h * ratio * 2))
+    if swap:
+        hint = hint[::-1]
+    image.draft(None, hint)
 
 
 def _convert_mode(image, fmt, has_alpha):
@@ -237,6 +273,15 @@ class StdImageFieldFile(ImageFieldFile):
         resample = variation["resample"]
         fmt = get_variation_format(variation)
 
+        # Rotated or mirrored photos (EXIF orientation 2-8) are transposed before
+        # the resize, so width, height and crop apply to the image as displayed.
+        # Other images keep the v1.2.0 order, which keeps their output identical.
+        orientation = _exif_orientation(image)
+        transposed = orientation in range(2, 9)
+        if transposed:
+            _draft_for_variation(image, variation, orientation)
+            image = ImageOps.exif_transpose(image)
+
         if cls.is_smaller(image, variation):
             factor = 1
             target_w = variation["width"] or float("inf")
@@ -263,7 +308,8 @@ class StdImageFieldFile(ImageFieldFile):
                 thumb_size = tuple(i if i is not None else 2**16 for i in size)
                 image.thumbnail(thumb_size, resample=resample)
 
-        image = ImageOps.exif_transpose(image)
+        if not transposed:
+            image = ImageOps.exif_transpose(image)
 
         has_alpha = _has_alpha(image)
         image = _convert_mode(image, fmt, has_alpha)
