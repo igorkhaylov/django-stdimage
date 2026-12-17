@@ -147,14 +147,22 @@ class Command(BaseCommand):
 
     def prune(self, fields, dry_run):
         """Delete variation files that the selected fields no longer define."""
-        # Built completely before the first delete: a database error aborts the
-        # command while nothing has been removed yet.
+        # Every database read happens before the first listdir or delete: a
+        # database error aborts the command while nothing has been removed yet, and
+        # a row saved while the files are being deleted can neither be missing from
+        # ``protected`` nor have its new files listed as candidates. The originals
+        # are read before ``protected``, so every original that is still referenced
+        # once ``protected`` is built is protected along with its variations.
+        originals = [
+            (route, field, _originals_by_dir(model_class, field))
+            for route, model_class, _field_name, field in fields
+        ]
         protected = _collect_protected_names()
         handled = set()
         total_files = total_bytes = 0
-        for route, model_class, _field_name, field in fields:
+        for route, field, by_dir in originals:
             field_files = field_bytes = 0
-            for path in _prune_candidates(model_class, field, protected):
+            for path in _prune_candidates(field, by_dir, protected):
                 if path in handled:  # the same file seen through another route
                     continue
                 handled.add(path)
@@ -363,15 +371,26 @@ def _collect_protected_names():
     return protected
 
 
-def _prune_candidates(model, field, protected):
+def _originals_by_dir(model, field):
+    """Return ``{directory: {base names}}`` of the field's originals."""
+    by_dir = defaultdict(set)
+    try:
+        for name in _original_names(model, field.attname):
+            directory, file_name = os.path.split(name)
+            by_dir[directory].add(os.path.splitext(file_name)[0])
+    except DatabaseError as e:
+        raise CommandError(
+            f"Cannot read {model._meta.label}.{field.name} ({e}); nothing was deleted."
+        ) from e
+    return by_dir
+
+
+def _prune_candidates(field, by_dir, protected):
     """Yield the variation files of the field's originals that are not protected.
 
-    Every directory that holds an original is listed once.
+    ``by_dir`` comes from ``_originals_by_dir``. Every directory that holds an
+    original is listed once.
     """
-    by_dir = defaultdict(set)
-    for name in _original_names(model, field.attname):
-        directory, file_name = os.path.split(name)
-        by_dir[directory].add(os.path.splitext(file_name)[0])
     for directory in sorted(by_dir):
         bases = by_dir[directory]
         try:

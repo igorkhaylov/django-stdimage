@@ -511,6 +511,58 @@ class TestPrune:
         # b.small.webp belongs to b.jpg now and small is AVIF.
         assert "b.small.webp" not in os.listdir(prune_setup)
 
+    @pytest.mark.parametrize(
+        "routes",
+        [
+            ["tests.PruneModel.other", "tests.PruneModel.image"],
+            ["tests.PruneModel.image"],
+        ],
+    )
+    def test_prune_keeps_rows_saved_during_the_run(
+        self, prune_setup, monkeypatch, routes
+    ):
+        # An editor uploads an image while prune lists and deletes files: the new
+        # row and its freshly rendered variations must survive.
+        fresh = ["fresh.jpg", "fresh.small.avif", "fresh.gone.webp"]
+        listdir = MyFileSystemStorage.listdir
+
+        def upload_then_list(self, path):
+            if not PruneModel.objects.filter(image="prune/fresh.jpg").exists():
+                for name in fresh:
+                    with open(os.path.join(prune_setup, name), "wb") as f:
+                        f.write(b"x")
+                PruneModel.objects.create(image="prune/fresh.jpg")
+            return listdir(self, path)
+
+        monkeypatch.setattr(MyFileSystemStorage, "listdir", upload_then_list)
+        call_command("rendervariations", *routes, "--prune")
+        assert set(fresh) <= set(os.listdir(prune_setup))
+        assert "a.thumbnail.webp" not in os.listdir(prune_setup)
+
+    def test_prune_reads_the_database_before_listing(self, prune_setup, monkeypatch):
+        events = []
+        listdir = MyFileSystemStorage.listdir
+        original_names = command._original_names
+
+        def spy_names(model, attname):
+            events.append("db")
+            return original_names(model, attname)
+
+        def spy_listdir(self, path):
+            events.append("listdir")
+            return listdir(self, path)
+
+        monkeypatch.setattr(command, "_original_names", spy_names)
+        monkeypatch.setattr(MyFileSystemStorage, "listdir", spy_listdir)
+        call_command(
+            "rendervariations",
+            "tests.PruneModel.other",
+            "tests.PruneModel.image",
+            "--prune",
+        )
+        first_listdir = events.index("listdir")
+        assert "db" not in events[first_listdir:]
+
     def test_prune_ignores_missing_directory(self, clean_media):
         PruneModel.objects.create(image="gone/x.jpg")
         out = StringIO()
@@ -527,9 +579,12 @@ class TestPrune:
         call_command("rendervariations", "tests.PruneModel.image", "--prune")
         assert sorted(os.listdir(clean_media)) == ["r.jpg", "r.thumbnail.webp"]
 
-    def test_prune_database_error_deletes_nothing(self, prune_setup, monkeypatch):
+    @pytest.mark.parametrize("broken_model", [PruneNeighbourModel, PruneModel])
+    def test_prune_database_error_deletes_nothing(
+        self, prune_setup, monkeypatch, broken_model
+    ):
         def broken(model, attname):
-            if model is PruneNeighbourModel:
+            if model is broken_model:
                 raise DatabaseError("no such table")
             return original_names(model, attname)
 
