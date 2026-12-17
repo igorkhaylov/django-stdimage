@@ -120,6 +120,12 @@ class Command(BaseCommand):
                 do_render = f.field.render_variations
             count = queryset.count()
             images = queryset.values_list(field_name, flat=True).iterator()
+            if workers > 1:
+                # Rows that share an original must not render the same files in
+                # two threads at once: on a storage that does not overwrite, the
+                # second save would land under a new name (``a.small_XXXX.webp``).
+                count = queryset.order_by().values(field_name).distinct().count()
+                images = _unique(images)
 
             extra = {}
             if only is not None or workers > 1:
@@ -284,6 +290,15 @@ def _iter_results(kwargs_list, workers):
         finally:
             for future in pending:
                 future.cancel()
+
+
+def _unique(names):
+    """Yield every name once, in the order of first appearance."""
+    seen = set()
+    for name in names:
+        if name not in seen:
+            seen.add(name)
+            yield name
 
 
 def _available_cpus():

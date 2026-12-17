@@ -266,6 +266,82 @@ class TestWorkers:
             f"Processing: {obj.image.name}" for obj in objs
         ]
 
+    @pytest.mark.parametrize("replace", [False, True])
+    def test_workers_rows_sharing_a_file(self, image_upload_file, clean_media, replace):
+        first = ResizeModel.objects.create(image=image_upload_file)
+        expected = sorted(os.listdir(os.path.join(clean_media, "img")))
+        assert len(expected) == 3  # original, medium, thumbnail
+        for _ in range(11):
+            ResizeModel.objects.create(image=first.image.name)
+        if not replace:
+            first.image.delete_variations()
+        call_command(
+            "rendervariations", "tests.ResizeModel.image", workers=4, replace=replace
+        )
+        assert sorted(os.listdir(os.path.join(clean_media, "img"))) == expected
+
+    def test_workers_render_each_file_once(
+        self, image_upload_file, render_spy, no_progressbar
+    ):
+        first = ResizeModel.objects.create(image=image_upload_file)
+        for _ in range(5):
+            ResizeModel.objects.create(image=first.image.name)
+        second = ResizeModel.objects.create(image=image_upload_file)
+        ResizeModel.objects.create(image=first.image.name)
+        render_spy.clear()
+        out = StringIO()
+        call_command(
+            "rendervariations", "tests.ResizeModel.image", workers=4, stdout=out
+        )
+        assert sorted(name for name, _ in render_spy) == sorted(
+            [first.image.name] * 2 + [second.image.name] * 2
+        )
+        assert out.getvalue().splitlines() == [
+            f"Processing: {first.image.name}",
+            f"Processing: {second.image.name}",
+        ]
+
+    def test_workers_progressbar_counts_rendered_files(
+        self, image_upload_file, monkeypatch
+    ):
+        import progressbar
+
+        bars = []
+
+        class SpyBar(progressbar.ProgressBar):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                bars.append(self)
+
+        monkeypatch.setattr(progressbar, "ProgressBar", SpyBar)
+        first = ThumbnailModel.objects.create(image=image_upload_file)
+        for _ in range(7):
+            ThumbnailModel.objects.create(image=first.image.name)
+        ThumbnailModel.objects.create(image=image_upload_file)
+        call_command(
+            "rendervariations",
+            "tests.ThumbnailModel.image",
+            workers=3,
+            stdout=StringIO(),
+        )
+        call_command(
+            "rendervariations", "tests.ThumbnailModel.image", stdout=StringIO()
+        )
+        assert [(bar.max_value, bar.value) for bar in bars] == [(2, 2), (9, 9)]
+
+    def test_one_worker_keeps_one_line_per_row(
+        self, image_upload_file, render_spy, no_progressbar
+    ):
+        # The v1.2.0 path: every row is processed, also rows sharing a file.
+        first = ResizeModel.objects.create(image=image_upload_file)
+        for _ in range(2):
+            ResizeModel.objects.create(image=first.image.name)
+        render_spy.clear()
+        out = StringIO()
+        call_command("rendervariations", "tests.ResizeModel.image", stdout=out)
+        assert len(render_spy) == 3 * 2
+        assert out.getvalue().splitlines() == [f"Processing: {first.image.name}"] * 3
+
     @pytest.mark.parametrize("workers", ["0", "-2"])
     def test_workers_invalid(self, workers):
         with pytest.raises(CommandError, match="--workers"):
