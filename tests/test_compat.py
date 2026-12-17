@@ -1,6 +1,7 @@
 """Backward compatibility with django-stdimage v1.2.0."""
 
 import ast
+import configparser
 import functools
 import inspect
 import json
@@ -515,3 +516,11 @@ def test_serializer_keys_unchanged(image_upload_file, clean_media):
     data = StdImageSerializer().to_representation(obj.image)
     assert set(data) == {"original", "thumbnail", "small", "medium", "large"}
     assert data["small"] == "/img/image.small.webp"
+
+
+def test_package_version_above_v120():
+    # v1.2.0 installs as 6.1.0: pip only replaces it with a greater version.
+    config = configparser.ConfigParser()
+    config.read(Path(__file__).resolve().parent.parent / "setup.cfg")
+    version = tuple(int(part) for part in config["metadata"]["version"].split("."))
+    assert version > (6, 1, 0)

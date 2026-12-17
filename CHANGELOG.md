@@ -9,6 +9,12 @@ below; two of them change the pixels of **new** renders of some images (see
 "Changes to new renders"). Requirements are unchanged: Python ≥ 3.10, Django ≥ 5.2,
 Pillow ≥ 11.3. AVIF is optional.
 
+**Package version.** The fork is tagged `v1.x.y`, the installed package keeps the
+upstream numbering in `setup.cfg`: tags `v1.0.0`–`v1.2.0` install as
+`django-stdimage 6.1.0`, tag `v1.3.0` installs as `django-stdimage 6.2.0`
+(`pip show django-stdimage`). Because the version now grows, `pip install -U
+git+...@v1.3.0` over v1.2.0 really replaces the code; lock files show `6.2.0`.
+
 ### New features
 
 - **Output format per variation.** The optional top-level `format` key (`WEBP`, `AVIF`,
