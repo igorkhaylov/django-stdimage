@@ -5,6 +5,7 @@ from copy import deepcopy
 
 import pytest
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db.models.fields.files import ImageFieldFile
@@ -333,6 +334,35 @@ class TestValidators(TestStdImage):
         )
         assert "too small" in response.context["adminform"].form.errors["image"][0]
         assert not os.path.exists(os.path.join(IMG_DIR, "100.gif"))
+
+
+class TestForceMinSize:
+    @staticmethod
+    def _upload(width, height):
+        with io.BytesIO() as f:
+            Image.new("RGB", (width, height)).save(f, format="PNG")
+            return SimpleUploadedFile("image.png", f.getvalue())
+
+    def test_force_min_size_builtin_set(self):
+        field = StdImageField(upload_to="img/", force_min_size=True)
+        assert field.min_size == (1920, 100)
+
+    def test_force_min_size_width_only(self):
+        field = StdImageField(
+            upload_to="img/", force_min_size=True, variations={"w": {"width": 300}}
+        )
+        assert field.min_size == (300, 0)
+        field.validate(self._upload(300, 10), None)
+        with pytest.raises(ValidationError):
+            field.validate(self._upload(299, 10), None)
+
+    def test_force_min_size_both_axes(self):
+        field = StdImageField(
+            upload_to="img/",
+            force_min_size=True,
+            variations={"a": (600, 100), "b": (200, 400)},
+        )
+        assert field.min_size == (600, 400)
 
 
 class TestJPEGField(TestStdImage):

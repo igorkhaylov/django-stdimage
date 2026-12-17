@@ -305,9 +305,10 @@ class StdImageField(ImageField):
             self.add_variation(nm, prm)
 
         if self.variations and self.force_min_size:
+            # A missing width/height (None) means "unconstrained on this axis".
             self.min_size = (
-                max(self.variations.values(), key=lambda x: x["width"])["width"],
-                max(self.variations.values(), key=lambda x: x["height"])["height"],
+                max(v["width"] or 0 for v in self.variations.values()),
+                max(v["height"] or 0 for v in self.variations.values()),
             )
 
         kwargs.setdefault("max_length", 500)
@@ -357,7 +358,8 @@ class StdImageField(ImageField):
     def validate(self, value, model_instance):
         super().validate(value, model_instance)
         if self.force_min_size:
-            MinSizeValidator(self.min_size[0], self.min_size[1])(value)
+            # MinSizeValidator reads 0 as "infinite", so pass 1 for an unconstrained axis.
+            MinSizeValidator(self.min_size[0] or 1, self.min_size[1] or 1)(value)
 
     def save_form_data(self, instance, data):
         if self.delete_orphans and (data is False or data is not None):
