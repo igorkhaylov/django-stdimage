@@ -379,17 +379,30 @@ class StdImageField(ImageField):
         return super().pre_save(model_instance, add)
 
     def deconstruct(self):
+        # Variations do not change the schema (the column only stores the original's
+        # path), so they are not written into migrations. Old migrations that pass
+        # ``variations=`` still load: the constructor keeps accepting it.
         name, path, args, kwargs = super().deconstruct()
-        return (
-            name,
-            path,
-            args,
-            {
-                **kwargs,
-                "variations": self._variations,
-                "force_min_size": self.force_min_size,
-            },
-        )
+        kwargs.pop("variations", None)
+        return name, path, args, {**kwargs, "force_min_size": self.force_min_size}
+
+    def clone(self):
+        """Return an uninitialized copy of the field that keeps its variations.
+
+        ``Field.clone()`` rebuilds the field from ``deconstruct()``, which no
+        longer carries ``variations``; without this the copy would silently fall
+        back to the default variation set.
+        """
+        name, path, args, kwargs = self.deconstruct()
+        if "variations" in kwargs:  # a subclass put them back into deconstruct()
+            return self.__class__(*args, **kwargs)
+        try:
+            return self.__class__(*args, variations=self._variations, **kwargs)
+        except TypeError:
+            # A subclass that passes its own ``variations`` to super().__init__()
+            # (and therefore had to drop them from deconstruct() under v1.2.0)
+            # rejects a second one: rebuild it the way Field.clone() does.
+            return self.__class__(*args, **kwargs)
 
 
 class JPEGFieldFile(StdImageFieldFile):
