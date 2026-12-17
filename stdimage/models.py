@@ -655,21 +655,50 @@ class StdImageField(ImageField):
         else:
             # An explicit ``"format": None`` keeps the v1.2.0 dict shape.
             variation.pop("format", None)
-            if "format" in (variation.get("kwargs") or {}):
-                warnings.warn(
-                    f'Variation "{name}": kwargs["format"] is deprecated; set the'
-                    ' top-level "format" key and re-render the variations'
-                    " (rendervariations --replace). File names keep their current"
-                    " extension until then.",
-                    DeprecationWarning,
-                    stacklevel=3,
-                )
         if "sharpen" in variation:
             if variation["sharpen"] is None:
                 del variation["sharpen"]
             else:
                 _validate_sharpen(name, variation["sharpen"])
         self.variations[name] = variation
+        if hasattr(self, "model"):  # added after the field joined its model
+            self._warn_legacy_format()
+
+    def _warn_legacy_format(self):
+        """Warn once per field about variations that set ``kwargs["format"]``.
+
+        Only fields of real models warn: historical models that migrations build
+        (module ``__fake__``) and copies made by ``clone()`` do not, so old
+        migrations keep running under ``-W error`` once the models are fixed.
+        """
+        model = getattr(self, "model", None)
+        if (
+            model is None
+            or model.__module__ == "__fake__"
+            or getattr(self, "_legacy_format_warned", False)
+        ):
+            return
+        names = [
+            variation_name
+            for variation_name, variation in self.variations.items()
+            if "format" not in variation and "format" in (variation.get("kwargs") or {})
+        ]
+        if not names:
+            return
+        self._legacy_format_warned = True
+        warnings.warn(
+            '%s.%s: kwargs["format"] is deprecated (variation %s); set the'
+            ' top-level "format" key and re-render the variations'
+            " (rendervariations --replace). File names keep their current"
+            " extension until then."
+            % (
+                model._meta.label,
+                self.name,
+                ", ".join(f'"{variation_name}"' for variation_name in names),
+            ),
+            DeprecationWarning,
+            stacklevel=2,
+        )
 
     def set_variations(self, instance=None, **kwargs):
         """
@@ -697,6 +726,7 @@ class StdImageField(ImageField):
     def contribute_to_class(self, cls, name):
         """Generate all operations on specified signals."""
         super().contribute_to_class(cls, name)
+        self._warn_legacy_format()
         self._old_attname = f"_old_{self.name}"
         signals.post_init.connect(self.set_variations, sender=cls)
         if self.delete_orphans:

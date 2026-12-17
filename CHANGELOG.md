@@ -91,7 +91,10 @@ v1.2.0 code).
 
 ### Deprecations
 
-- `kwargs["format"]` in a variation emits a `DeprecationWarning`. It still works as
+- `kwargs["format"]` in a variation emits a `DeprecationWarning`, once per model
+  field when the model class is created. Historical models that migrations build and
+  `Field.clone()` never warn, so old migrations that still contain
+  `kwargs["format"]` run under `-W error` once the models are fixed. It still works as
   before: it switches the encoder but the file keeps the `.webp` extension. Use the
   top-level `format` key instead and re-render the variation (the file name then
   changes to the new extension). Setting both to different formats raises

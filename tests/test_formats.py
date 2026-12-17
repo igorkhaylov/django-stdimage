@@ -5,8 +5,12 @@ import warnings
 from io import BytesIO
 
 import pytest
+from django.apps.registry import Apps
 from django.core.files.base import ContentFile
 from django.core.files.storage import InMemoryStorage
+from django.db import models
+from django.db.migrations.state import ModelState
+from django.test.utils import isolate_apps
 from PIL import Image, features
 
 from stdimage import JPEGField, StdImageField
@@ -75,13 +79,93 @@ def test_format_none_is_no_format():
     assert "format" not in make_variation({"width": 10, "format": None})
 
 
-def test_legacy_kwargs_format_warns_and_keeps_webp_name():
-    with pytest.warns(DeprecationWarning, match='kwargs\\["format"\\] is deprecated'):
-        variation = make_variation({"width": 64, "kwargs": {"format": "JPEG"}})
+def test_legacy_kwargs_format_keeps_webp_name():
+    variation = make_variation({"width": 64, "kwargs": {"format": "JPEG"}})
     assert "format" not in variation
     name, data = render_file(StdImageFieldFile, JPEG_SRC, variation)
     assert name == "src/photo.v.webp"
     assert opened(data).format == "JPEG"
+
+
+LEGACY_VARIATIONS = {
+    "jpg": {"width": 64, "kwargs": {"format": "JPEG"}},
+    "png": (32, 32, False, {"format": "PNG"}),
+    "plain": {"width": 16},
+}
+
+
+def _deprecations(caught):
+    return [w for w in caught if issubclass(w.category, DeprecationWarning)]
+
+
+@isolate_apps("tests")
+def test_legacy_kwargs_format_warns_once_per_model_field():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+
+        class LegacyFormatModel(models.Model):
+            image = StdImageField(upload_to="img/", variations=LEGACY_VARIATIONS)
+            other = StdImageField(upload_to="img/", variations={"x": (10, 10)})
+
+    deprecations = _deprecations(caught)
+    assert [str(w.message) for w in deprecations] == [
+        'tests.LegacyFormatModel.image: kwargs["format"] is deprecated (variation'
+        ' "jpg", "png"); set the top-level "format" key and re-render the'
+        " variations (rendervariations --replace). File names keep their current"
+        " extension until then."
+    ]
+
+
+@isolate_apps("tests")
+def test_legacy_kwargs_format_abstract_model_warns_once():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+
+        class AbstractLegacy(models.Model):
+            image = StdImageField(upload_to="img/", variations=LEGACY_VARIATIONS)
+
+            class Meta:
+                abstract = True
+
+        class ChildA(AbstractLegacy):
+            pass
+
+        class ChildB(AbstractLegacy):
+            pass
+
+    assert len(_deprecations(caught)) == 1
+
+
+@isolate_apps("tests")
+def test_legacy_kwargs_format_silent_for_historical_models_and_clones():
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+
+        class LegacyHistoryModel(models.Model):
+            image = StdImageField(upload_to="img/", variations=LEGACY_VARIATIONS)
+
+    field = LegacyHistoryModel._meta.get_field("image")
+    with warnings.catch_warnings():
+        # Migrations build historical models from ModelState (clone() + a model
+        # class in module "__fake__"), also when the project runs with -W error.
+        warnings.simplefilter("error", DeprecationWarning)
+        clone = field.clone()
+        StdImageField(upload_to="img/", variations=LEGACY_VARIATIONS)
+        state = ModelState.from_model(LegacyHistoryModel)
+        historical = state.render(Apps())
+    assert historical.__module__ == "__fake__"
+    assert historical._meta.get_field("image").variations == field.variations
+    assert clone.variations == field.variations
+
+
+@isolate_apps("tests")
+def test_legacy_kwargs_format_added_later_warns():
+    class LateModel(models.Model):
+        image = StdImageField(upload_to="img/", variations={"x": (10, 10)})
+
+    field = LateModel._meta.get_field("image")
+    with pytest.warns(DeprecationWarning, match='variation "late"'):
+        field.add_variation("late", {"width": 10, "kwargs": {"format": "PNG"}})
 
 
 def test_no_warning_without_legacy_format():

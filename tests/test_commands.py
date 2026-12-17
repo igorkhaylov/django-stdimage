@@ -362,12 +362,11 @@ class TestWorkers:
                 },
             }
         ).variations
-        with pytest.warns(DeprecationWarning):
-            variations.update(
-                StdImageField(
-                    variations={"legacy": {"width": 40, "kwargs": {"format": "avif"}}}
-                ).variations
-            )
+        variations.update(
+            StdImageField(
+                variations={"legacy": {"width": 40, "kwargs": {"format": "avif"}}}
+            ).variations
+        )
         monkeypatch.setattr(field, "variations", variations)
         monkeypatch.setattr(field, "render_variations", True)
         snapshot = {

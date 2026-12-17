@@ -299,7 +299,8 @@ unknown `format` raises `ValueError` when the field is created. The file name is
 **`kwargs["format"]` is deprecated.** Before v1.3.0 the only way to change the encoder
 was `'kwargs': {'format': 'JPEG'}`, which writes a JPEG into a file named `.webp`. That
 still works the same way (the file name keeps the `.webp` extension, because existing
-files and URLs use it), but it emits a `DeprecationWarning`. To migrate, move it to the
+files and URLs use it), but it emits a `DeprecationWarning` (once per model field;
+not for the historical models of old migrations). To migrate, move it to the
 top-level `format` key and re-render the variation
 (`rendervariations app.Model.field --only <name> --replace`, then `--prune`, see below):
 the file name changes to the new extension. Setting both keys to different formats
