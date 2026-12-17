@@ -1,3 +1,4 @@
+import os
 from io import BytesIO
 
 from django.core.files.base import ContentFile
@@ -196,4 +197,65 @@ class CustomRenderVariationsModel(models.Model):
         upload_to=upload_to,
         variations={"thumbnail": (150, 150)},
         render_variations=custom_render_variations,
+    )
+
+
+class LegacySignatureFieldFile(StdImageFieldFile):
+    """Overrides the hooks with their v1.2.0 signatures and records the calls."""
+
+    calls = []
+
+    @classmethod
+    def get_variation_name(cls, file_name, variation_name):
+        path, _ = os.path.splitext(file_name)
+        path, file_name = os.path.split(path)
+        return os.path.join(path, f"{file_name}.legacy.{variation_name}.webp")
+
+    @classmethod
+    def render_variation(cls, *args, **kwargs):
+        cls.calls.append(("render_variation", args, kwargs))
+        return super().render_variation(*args, **kwargs)
+
+    @classmethod
+    def process_variation(cls, variation, image):
+        cls.calls.append(("process_variation", variation["name"]))
+        return super().process_variation(variation, image)
+
+
+class LegacySignatureField(StdImageField):
+    attr_class = LegacySignatureFieldFile
+
+
+class LegacySignatureModel(models.Model):
+    """A v1.2.0-style subclass: no variation sets ``format``."""
+
+    image = LegacySignatureField(
+        upload_to=upload_to,
+        variations={"thumbnail": (100, 75), "small": {"width": 50}},
+    )
+
+
+class AvifModel(models.Model):
+    image = StdImageField(
+        upload_to=upload_to,
+        variations={"card": {"width": 64, "format": "AVIF"}},
+    )
+
+
+class FormatsModel(models.Model):
+    """One variation per output format, plus one without ``format``.
+
+    Nothing is rendered on save, so no codec is needed to use the model.
+    """
+
+    image = StdImageField(
+        upload_to=upload_to,
+        variations={
+            "plain": {"width": 40},
+            "webp": {"width": 40, "format": "webp"},
+            "avif": {"width": 40, "format": "AVIF"},
+            "jpeg": {"width": 40, "format": "JPEG"},
+            "png": {"width": 40, "format": "PNG"},
+        },
+        render_variations=False,
     )

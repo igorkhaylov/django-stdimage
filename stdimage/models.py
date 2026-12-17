@@ -1,8 +1,10 @@
 import logging
 import os
+import warnings
 from io import BytesIO
 
 from django.conf import settings
+from django.core import checks
 from django.core.exceptions import ImproperlyConfigured
 from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
@@ -12,7 +14,7 @@ from django.db.models.fields.files import (
     ImageFieldFile,
     ImageFileDescriptor,
 )
-from PIL import Image, ImageFile, ImageOps
+from PIL import Image, ImageFile, ImageOps, features
 from PIL.Image import Resampling
 
 from .validators import MinSizeValidator
@@ -37,6 +39,104 @@ DEFAULT_VARIATIONS = {
 
 # Name of the Django setting that overrides DEFAULT_VARIATIONS project-wide.
 DEFAULT_VARIATIONS_SETTING = "STDIMAGE_DEFAULT_VARIATIONS"
+
+
+# Output formats a variation can request with the top-level ``format`` key.
+#   ext         — extension of the variation file
+#   feature     — name for ``PIL.features.check()`` (system check stdimage.E001)
+#   mode        — "rgb_alpha": RGBA when the image has alpha, else RGB;
+#                 "flatten": RGB, alpha composited onto white;
+#                 "keep": keep the image mode when the format can store it
+#   save_kwargs — defaults for ``Image.save()``; ``variation["kwargs"]`` wins
+# A variation without ``format`` keeps the v1.2.0 behaviour (WebP q85 method 4 in a
+# ``.webp`` file, ``kwargs["format"]`` may still switch the encoder) and never reads
+# this table.
+FORMATS = {
+    "WEBP": {
+        "ext": "webp",
+        "feature": "webp",
+        "mode": "rgb_alpha",
+        "save_kwargs": {"quality": 85, "method": 4},
+    },
+    "AVIF": {
+        "ext": "avif",
+        "feature": "avif",
+        "mode": "rgb_alpha",
+        "save_kwargs": {"quality": 60, "speed": 6},
+    },
+    "JPEG": {
+        "ext": "jpeg",
+        "feature": "jpg",
+        "mode": "flatten",
+        "save_kwargs": {"quality": 85, "optimize": True, "progressive": True},
+    },
+    "PNG": {
+        "ext": "png",
+        "feature": "zlib",
+        "mode": "keep",
+        "save_kwargs": {"optimize": True},
+    },
+}
+
+# Every extension a variation file can have.
+VARIATION_EXTENSIONS = frozenset(spec["ext"] for spec in FORMATS.values())
+
+# Image modes PNG can store as they are.
+_PNG_MODES = frozenset({"1", "L", "LA", "I", "I;16", "P", "RGB", "RGBA"})
+
+
+def normalize_format(value):
+    """Return the upper-cased variation format, or ``None`` when it is not set.
+
+    Raise ``ValueError`` for anything that is not a known format name.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or value.upper() not in FORMATS:
+        raise ValueError(
+            "Unknown variation format %r. Supported formats: %s"
+            % (value, ", ".join(sorted(FORMATS)))
+        )
+    return value.upper()
+
+
+def get_variation_format(variation):
+    """Return the normalized top-level ``format`` of a variation, or ``None``.
+
+    Works on raw variation dicts too (e.g. after a JSON round trip through a task
+    queue): lower-case values and missing keys are fine. Raise ``ValueError`` when
+    the top-level ``format`` and the legacy ``kwargs["format"]`` disagree.
+    """
+    fmt = normalize_format(variation.get("format"))
+    legacy = (variation.get("kwargs") or {}).get("format")
+    if fmt is not None and legacy is not None and str(legacy).upper() != fmt:
+        raise ValueError(
+            'Variation "%s": "format" is %r but kwargs["format"] is %r. '
+            'Remove kwargs["format"].' % (variation.get("name"), fmt, legacy)
+        )
+    return fmt
+
+
+def _has_alpha(image):
+    return image.mode in ("RGBA", "LA", "PA") or (
+        image.mode == "P" and "transparency" in image.info
+    )
+
+
+def _convert_mode(image, fmt, has_alpha):
+    """Convert the image to a mode the output format can store."""
+    policy = FORMATS[fmt]["mode"] if fmt is not None else "rgb_alpha"
+    if policy == "flatten":
+        if not has_alpha:
+            return image.convert("RGB")
+        rgba = image.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(background, rgba).convert("RGB")
+    if policy == "keep" and image.mode in _PNG_MODES:
+        return image
+    # WebP and AVIF support RGB and RGBA. Preserve alpha when the source has
+    # transparency; otherwise use RGB for a smaller output file.
+    return image.convert("RGBA" if has_alpha else "RGB")
 
 
 def get_default_variations():
@@ -111,7 +211,7 @@ class StdImageFieldFile(ImageFieldFile):
         cls, file_name, variation, replace=True, storage=default_storage
     ):
         """Render an image variation and saves it to the storage."""
-        variation_name = cls.get_variation_name(file_name, variation["name"])
+        variation_name = cls.get_variation_file_name(file_name, variation)
         file_overwrite = getattr(storage, "file_overwrite", False)
         if not replace and storage.exists(variation_name):
             logger.info('File "%s" already exists.', variation_name)
@@ -135,6 +235,7 @@ class StdImageFieldFile(ImageFieldFile):
     def process_variation(cls, variation, image):
         """Process variation before actual saving."""
         resample = variation["resample"]
+        fmt = get_variation_format(variation)
 
         if cls.is_smaller(image, variation):
             factor = 1
@@ -164,28 +265,48 @@ class StdImageFieldFile(ImageFieldFile):
 
         image = ImageOps.exif_transpose(image)
 
-        # WebP supports RGB and RGBA. Preserve alpha when the source has transparency;
-        # otherwise use RGB for a smaller output file.
-        has_alpha = image.mode in ("RGBA", "LA", "PA") or (
-            image.mode == "P" and "transparency" in image.info
-        )
-        image = image.convert("RGBA" if has_alpha else "RGB")
+        has_alpha = _has_alpha(image)
+        image = _convert_mode(image, fmt, has_alpha)
 
-        save_kargs = {
-            "format": "WEBP",
-            "quality": 85,  # near-lossless for photos; good size/quality balance
-            "method": 4,  # compression effort 0-6: 4 is the balanced default
-        }
-        save_kargs.update(variation.get("kwargs", {}))
+        if fmt is None:
+            # v1.2.0 behaviour: kwargs["format"] (deprecated) may switch the encoder.
+            save_kargs = {
+                "format": "WEBP",
+                "quality": 85,  # near-lossless for photos; good size/quality balance
+                "method": 4,  # compression effort 0-6: 4 is the balanced default
+            }
+            save_kargs.update(variation.get("kwargs", {}))
+        else:
+            save_kargs = {"format": fmt, **FORMATS[fmt]["save_kwargs"]}
+            save_kargs.update(
+                (key, value)
+                for key, value in (variation.get("kwargs") or {}).items()
+                if key != "format"
+            )
         return image, save_kargs
 
     @classmethod
-    def get_variation_name(cls, file_name, variation_name):
+    def get_variation_name(cls, file_name, variation_name, *, ext="webp"):
         """Return the variation file name based on the variation."""
         path, _ = os.path.splitext(file_name)
         path, file_name = os.path.split(path)
-        file_name = f"{file_name}.{variation_name}.webp"
+        file_name = f"{file_name}.{variation_name}.{ext}"
         return os.path.join(path, file_name)
+
+    @classmethod
+    def get_variation_file_name(cls, file_name, variation):
+        """Return the file name of a variation, taking its ``format`` into account.
+
+        A variation without ``format`` calls ``get_variation_name`` exactly as v1.2.0
+        did (two positional arguments), so subclasses that override it with the old
+        signature keep working.
+        """
+        fmt = get_variation_format(variation)
+        if fmt is None:
+            return cls.get_variation_name(file_name, variation["name"])
+        return cls.get_variation_name(
+            file_name, variation["name"], ext=FORMATS[fmt]["ext"]
+        )
 
     def delete(self, save=True):
         self.delete_variations()
@@ -194,8 +315,8 @@ class StdImageFieldFile(ImageFieldFile):
     def delete_variations(self):
         if not self.name:
             return
-        for variation in self.field.variations:
-            variation_name = self.get_variation_name(self.name, variation)
+        for variation in self.field.variations.values():
+            variation_name = self.get_variation_file_name(self.name, variation)
             self.storage.delete(variation_name)
 
     def __getstate__(self):
@@ -322,6 +443,21 @@ class StdImageField(ImageField):
         else:
             variation.update(params)
         variation["name"] = name
+        fmt = get_variation_format(variation)
+        if fmt is not None:
+            variation["format"] = fmt
+        else:
+            # An explicit ``"format": None`` keeps the v1.2.0 dict shape.
+            variation.pop("format", None)
+            if "format" in (variation.get("kwargs") or {}):
+                warnings.warn(
+                    f'Variation "{name}": kwargs["format"] is deprecated; set the'
+                    ' top-level "format" key and re-render the variations'
+                    " (rendervariations --replace). File names keep their current"
+                    " extension until then.",
+                    DeprecationWarning,
+                    stacklevel=3,
+                )
         self.variations[name] = variation
 
     def set_variations(self, instance=None, **kwargs):
@@ -338,8 +474,8 @@ class StdImageField(ImageField):
             field = getattr(instance, self.name)
             if field._committed:
                 for name, variation in list(self.variations.items()):
-                    variation_name = self.attr_class.get_variation_name(
-                        field.name, variation["name"]
+                    variation_name = self.attr_class.get_variation_file_name(
+                        field.name, variation
                     )
                     variation_field = ImageFieldFile(instance, self, variation_name)
                     setattr(field, name, variation_field)
@@ -386,6 +522,32 @@ class StdImageField(ImageField):
         kwargs.pop("variations", None)
         return name, path, args, {**kwargs, "force_min_size": self.force_min_size}
 
+    def check(self, **kwargs):
+        return [*super().check(**kwargs), *self._check_variation_formats()]
+
+    def _check_variation_formats(self):
+        errors = []
+        for variation_name, variation in self.variations.items():
+            fmt = variation.get("format")
+            if not fmt:
+                # Variations without an explicit format are never checked, so
+                # projects without e.g. libwebp keep a clean ``manage.py check``.
+                continue
+            feature = FORMATS[fmt]["feature"]
+            if not features.check(feature):
+                errors.append(
+                    checks.Error(
+                        f"{self.model._meta.label}.{self.name}: variation"
+                        f' "{variation_name}" uses format "{fmt}", but this Pillow'
+                        f' build has no "{feature}" support.',
+                        hint="Install a Pillow build with this codec or change the"
+                        ' variation "format".',
+                        obj=self,
+                        id="stdimage.E001",
+                    )
+                )
+        return errors
+
     def clone(self):
         """Return an uninitialized copy of the field that keeps its variations.
 
@@ -407,7 +569,7 @@ class StdImageField(ImageField):
 
 class JPEGFieldFile(StdImageFieldFile):
     @classmethod
-    def get_variation_name(cls, file_name, variation_name):
+    def get_variation_name(cls, file_name, variation_name, *, ext="jpeg"):
         path = super().get_variation_name(file_name, variation_name)
         path, ext = os.path.splitext(path)
         return "%s.jpeg" % path
@@ -458,3 +620,13 @@ class JPEGFieldFile(StdImageFieldFile):
 
 class JPEGField(StdImageField):
     attr_class = JPEGFieldFile
+
+    def add_variation(self, name, params):
+        super().add_variation(name, params)
+        variation = self.variations[name]
+        if variation.get("format") not in (None, "JPEG"):
+            raise ValueError(
+                f'Variation "{name}": JPEGField variations are always JPEG, got'
+                f' format {variation["format"]!r}. Use StdImageField for other'
+                " formats."
+            )
