@@ -23,7 +23,10 @@ INSTALLED_APPS = (
     "tests",
 )
 
-DEFAULT_FILE_STORAGE = "tests.storage.MyFileSystemStorage"
+STORAGES = {
+    "default": {"BACKEND": "tests.storage.MyFileSystemStorage"},
+    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+}
 
 TEMPLATES = [
     {
