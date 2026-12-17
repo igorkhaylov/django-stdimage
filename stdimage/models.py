@@ -192,6 +192,8 @@ class StdImageFieldFile(ImageFieldFile):
         super().delete(save)
 
     def delete_variations(self):
+        if not self.name:
+            return
         for variation in self.field.variations:
             variation_name = self.get_variation_name(self.name, variation)
             self.storage.delete(variation_name)

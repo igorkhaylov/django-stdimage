@@ -229,6 +229,18 @@ class TestModel(TestStdImage):
             source_file.seek(0)
             assert source_file.read() != f.read()
 
+    @pytest.mark.django_db
+    def test_delete_empty_field_with_delete_orphans(self, monkeypatch):
+        """An empty field with delete_orphans=True can be deleted (post_delete)."""
+        instance = ThumbnailModel.objects.create(image=None)
+        storage = instance.image.storage
+        calls = []
+        monkeypatch.setattr(storage, "delete", lambda name: calls.append(name))
+        instance.image.delete_variations()
+        instance.delete()
+        assert calls == []
+        assert not ThumbnailModel.objects.exists()
+
 
 class TestUtils(TestStdImage):
     """Tests Utils"""
