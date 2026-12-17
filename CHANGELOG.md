@@ -30,12 +30,17 @@ git+...@v1.3.0` over v1.2.0 really replaces the code; lock files show `6.2.0`.
 - **`rendervariations --only small,card`** renders (with `--replace`: re-renders) only
   the listed variations.
 - **`rendervariations --workers N`** renders in `N` threads. AVIF variations without an
-  explicit `max_threads` get `max(1, CPUs // N)` encoder threads.
+  explicit `max_threads` get `max(1, CPUs // N)` encoder threads. Rows that share an
+  original render it once (no `a.small_XXXX.webp` duplicates on storages that do not
+  overwrite); the progress counts distinct files. With one worker (the default) every
+  row is processed as before.
 - **`rendervariations --prune [--dry-run]`** deletes variation files the field no longer
   defines (removed variations, old extensions). It never deletes a file referenced by
   any `FileField` of any installed model or a variation expected by any
-  `StdImageField`, reads rows through `_base_manager`, builds that protection list in
-  full before deleting anything, and lists each directory once.
+  `StdImageField`, reads rows through `_base_manager`, reads the database in full
+  (originals of the selected fields, then the protection list) before listing or
+  deleting anything, and lists each directory once. Rows saved while it runs are left
+  alone.
 - **Variations are no longer written into migrations.** `StdImageField.deconstruct()`
   no longer returns `variations`, so changing `STDIMAGE_DEFAULT_VARIATIONS` or a
   field's variations needs no `AlterField`. Old migrations with `variations=` still
@@ -129,6 +134,15 @@ These only affect code that goes beyond the documented API or opts into the new 
   time the migration runs.
 - AVIF output rendered with `--workers > 1` uses fewer encoder threads; the bytes may
   differ slightly from a single-threaded render.
+- `--prune` deletes every `<base>.<name>.<webp|avif|png|jpeg>` file that sits next to
+  an original of the selected fields and that no `FileField`/`ImageField` value and no
+  current variation references. A file used only from elsewhere (a URL hard-coded in
+  rich text, a template, another service) is deleted too: run `--dry-run` first and
+  check the list.
+- Rendering (`rendervariations` without `--prune`) reads rows through the model's
+  `_default_manager`, as v1.2.0 did, while `--prune` protects files through
+  `_base_manager`. Rows hidden by a soft-delete default manager keep their files but
+  do not get new variations; render them separately if they may be restored.
 - Unchanged and known: `ImageFile.LOAD_TRUNCATED_IMAGES = True` is still set on import;
   an RGBA source with the deprecated `kwargs["format"] = "JPEG"` still fails as in
   v1.2.0 (use `"format": "JPEG"`, which flattens).

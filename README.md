@@ -532,10 +532,16 @@ What `--prune` considers and what it keeps:
   `StdImageField` expects for any of its files. A file used by several fields keeps the
   variations of all of them.
 * Rows are read with `_base_manager`, so files of rows hidden by a custom default
-  manager (e.g. soft deletion) are kept. The protection list is built in full before
-  the first file is deleted; if a model's table cannot be read, nothing is deleted.
+  manager (e.g. soft deletion) are kept. All database reads (the originals, then the
+  protection list) happen before the first directory is listed; if a model's table
+  cannot be read, nothing is deleted. Rows saved while prune runs are not touched.
+  Rendering, on the other hand, reads rows through `_default_manager` (as before), so
+  hidden rows do not get new variations.
+* Anything else that matches the pattern is deleted, also a file that is only used
+  from outside the database fields (e.g. a URL hard-coded in rich text). Check the
+  `--dry-run` list.
 * Each directory is listed once (`storage.listdir`), so on S3 it costs a few requests
-  per directory, not per image.
+  per directory, not per image, plus one size request (`HEAD`) per file it deletes.
 
 Switching to a new variation set, e.g. after changing `STDIMAGE_DEFAULT_VARIATIONS`:
 
