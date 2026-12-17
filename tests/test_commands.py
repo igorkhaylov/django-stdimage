@@ -6,6 +6,7 @@ from io import StringIO
 
 import pytest
 from django.core.management import CommandError, call_command
+from django.db import DatabaseError
 
 from stdimage import StdImageField
 from stdimage.management.commands import rendervariations as command
@@ -14,9 +15,12 @@ from tests.models import (
     CustomRenderVariationsModel,
     FormatsModel,
     MyStorageModel,
+    PruneModel,
+    PruneNeighbourModel,
     ResizeModel,
     ThumbnailModel,
 )
+from tests.storage import MyFileSystemStorage
 
 
 def _read(path):
@@ -371,3 +375,183 @@ class TestWorkers:
         items = ({"file_name": str(i)} for i in range(50))
         with pytest.raises(CommandError, match="boom"):
             list(command._iter_results(items, 4))
+
+
+PRUNE_FILES = {
+    "a.jpg": 100,
+    "a.thumbnail.webp": 10,
+    "a.small.webp": 20,
+    "a.small.avif": 30,
+    "a.large.webp": 40,
+    "a.old.webp": 50,
+    "a.2023.png": 60,
+    "b.small.webp": 70,
+}
+
+
+@pytest.fixture
+def prune_setup(clean_media, monkeypatch):
+    """Files of PruneModel ``prune/a.jpg``; ``small`` switched to AVIF."""
+    directory = os.path.join(clean_media, "prune")
+    os.makedirs(directory)
+    for name, size in PRUNE_FILES.items():
+        with open(os.path.join(directory, name), "wb") as f:
+            f.write(b"x" * size)
+    PruneModel.objects.create(image="prune/a.jpg", other="prune/a.jpg")
+    # Hidden by the default manager: protection must read _base_manager.
+    PruneNeighbourModel._base_manager.create(picture="prune/a.2023.png")
+    field = PruneModel._meta.get_field("image")
+    monkeypatch.setattr(
+        field,
+        "variations",
+        StdImageField(
+            variations={"small": {"width": 400, "format": "AVIF"}}
+        ).variations,
+    )
+    return directory
+
+
+@pytest.mark.django_db
+class TestPrune:
+    def test_prune(self, prune_setup):
+        out = StringIO()
+        call_command(
+            "rendervariations", "tests.PruneModel.image", "--prune", stdout=out
+        )
+        assert sorted(os.listdir(prune_setup)) == [
+            "a.2023.png",
+            "a.jpg",
+            "a.large.webp",
+            "a.small.avif",
+            "b.small.webp",
+        ]
+        assert out.getvalue().splitlines() == [
+            "tests.PruneModel.image: 3 file(s), 80 byte(s)",
+            "Deleted 3 file(s), 80 byte(s).",
+        ]
+
+    def test_prune_verbose(self, prune_setup):
+        out = StringIO()
+        call_command(
+            "rendervariations",
+            "tests.PruneModel.image",
+            "--prune",
+            verbosity=2,
+            stdout=out,
+        )
+        assert out.getvalue().splitlines()[:3] == [
+            "Deleted: prune/a.old.webp",
+            "Deleted: prune/a.small.webp",
+            "Deleted: prune/a.thumbnail.webp",
+        ]
+
+    def test_prune_dry_run(self, prune_setup):
+        out = StringIO()
+        call_command(
+            "rendervariations",
+            "tests.PruneModel.image",
+            "--prune",
+            "--dry-run",
+            "-i",
+            "--workers",
+            "4",
+            stdout=out,
+        )
+        assert sorted(os.listdir(prune_setup)) == sorted(PRUNE_FILES)
+        assert out.getvalue().splitlines() == [
+            "Would delete: prune/a.old.webp (50 bytes)",
+            "Would delete: prune/a.small.webp (20 bytes)",
+            "Would delete: prune/a.thumbnail.webp (10 bytes)",
+            "tests.PruneModel.image: 3 file(s), 80 byte(s)",
+            "Would delete 3 file(s), 80 byte(s).",
+        ]
+
+    def test_prune_both_fields_of_the_same_file(self, prune_setup):
+        out = StringIO()
+        call_command(
+            "rendervariations",
+            "tests.PruneModel.image",
+            "tests.PruneModel.other",
+            "--prune",
+            "--dry-run",
+            stdout=out,
+        )
+        # a.large.webp is expected by ``other``, a.small.avif by ``image``; each
+        # candidate is reported once.
+        assert out.getvalue().splitlines() == [
+            "Would delete: prune/a.old.webp (50 bytes)",
+            "Would delete: prune/a.small.webp (20 bytes)",
+            "Would delete: prune/a.thumbnail.webp (10 bytes)",
+            "tests.PruneModel.image: 3 file(s), 80 byte(s)",
+            "tests.PruneModel.other: 0 file(s), 0 byte(s)",
+            "Would delete 3 file(s), 80 byte(s).",
+        ]
+
+    def test_prune_keeps_originals_of_any_row(self, prune_setup):
+        # A row of the same field whose original looks like a variation of a.jpg.
+        PruneModel.objects.create(image="prune/a.old.webp")
+        call_command("rendervariations", "tests.PruneModel.image", "--prune")
+        assert "a.old.webp" in os.listdir(prune_setup)
+        assert "a.thumbnail.webp" not in os.listdir(prune_setup)
+
+    def test_prune_lists_each_directory_once(self, prune_setup, monkeypatch):
+        PruneModel.objects.create(image="prune/b.jpg")
+        PruneModel.objects.create(image="prune/c.jpg")
+        PruneModel.objects.create(image="other/d.jpg")
+        calls = []
+        listdir = MyFileSystemStorage.listdir
+
+        def spy(self, path):
+            calls.append(path)
+            return listdir(self, path)
+
+        monkeypatch.setattr(MyFileSystemStorage, "listdir", spy)
+        call_command("rendervariations", "tests.PruneModel.image", "--prune")
+        assert calls == ["other", "prune"]
+        # b.small.webp belongs to b.jpg now and small is AVIF.
+        assert "b.small.webp" not in os.listdir(prune_setup)
+
+    def test_prune_ignores_missing_directory(self, clean_media):
+        PruneModel.objects.create(image="gone/x.jpg")
+        out = StringIO()
+        call_command(
+            "rendervariations", "tests.PruneModel.image", "--prune", stdout=out
+        )
+        assert out.getvalue().splitlines()[-1] == "Deleted 0 file(s), 0 byte(s)."
+
+    def test_prune_root_directory(self, clean_media):
+        for name in ("r.jpg", "r.thumbnail.webp", "r.gone.webp"):
+            with open(os.path.join(clean_media, name), "wb") as f:
+                f.write(b"x")
+        PruneModel.objects.create(image="r.jpg")
+        call_command("rendervariations", "tests.PruneModel.image", "--prune")
+        assert sorted(os.listdir(clean_media)) == ["r.jpg", "r.thumbnail.webp"]
+
+    def test_prune_database_error_deletes_nothing(self, prune_setup, monkeypatch):
+        def broken(model, attname):
+            if model is PruneNeighbourModel:
+                raise DatabaseError("no such table")
+            return original_names(model, attname)
+
+        original_names = command._original_names
+        monkeypatch.setattr(command, "_original_names", broken)
+        with pytest.raises(CommandError, match="nothing was deleted"):
+            call_command("rendervariations", "tests.PruneModel.image", "--prune")
+        assert sorted(os.listdir(prune_setup)) == sorted(PRUNE_FILES)
+
+    def test_dry_run_without_prune_raises(self):
+        with pytest.raises(CommandError, match="--dry-run can only be used"):
+            call_command("rendervariations", "tests.PruneModel.image", "--dry-run")
+
+    @pytest.mark.parametrize("flags", [["--replace"], ["--only", "small"]])
+    def test_prune_with_only_or_replace_raises(self, flags):
+        with pytest.raises(CommandError, match="cannot be combined"):
+            call_command(
+                "rendervariations", "tests.PruneModel.image", "--prune", *flags
+            )
+
+    def test_prune_needs_stdimage_field(self):
+        with pytest.raises(CommandError, match="is not a StdImageField"):
+            call_command(
+                "rendervariations", "tests.PruneNeighbourModel.picture", "--prune"
+            )

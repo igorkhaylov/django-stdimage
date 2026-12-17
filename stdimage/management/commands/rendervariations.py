@@ -1,13 +1,22 @@
 import os
-from collections import deque
+import re
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 
 from django.apps import apps
 from django.core.management import BaseCommand, CommandError
-from django.db import connections
+from django.db import DatabaseError, connections
+from django.db.models import FileField
 
-from stdimage.models import StdImageField, get_variation_format
+from stdimage.models import VARIATION_EXTENSIONS, StdImageField, get_variation_format
 from stdimage.utils import render_variations
+
+# ``{base}.{variation}.{ext}``: what get_variation_name produces. ``[\w-]+`` has no
+# dots, so ``photo.2023.small.webp`` is never read as a variation of ``photo.jpg``.
+VARIATION_FILE_RE = re.compile(
+    r"^(?P<base>.+)\.(?P<name>[\w-]+)\.(?P<ext>%s)$"
+    % "|".join(sorted(VARIATION_EXTENSIONS))
+)
 
 
 class Command(BaseCommand):
@@ -49,28 +58,56 @@ class Command(BaseCommand):
             default=1,
             help="Number of threads that render images in parallel (default: 1).",
         )
+        parser.add_argument(
+            "--prune",
+            action="store_true",
+            dest="prune",
+            default=False,
+            help=(
+                "Delete variation files the field no longer defines (old names or "
+                "extensions) instead of rendering. Files referenced by any "
+                "FileField and files expected by any StdImageField are kept."
+            ),
+        )
+        parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            dest="dry_run",
+            default=False,
+            help="With --prune: list what would be deleted, delete nothing.",
+        )
 
     def handle(self, *args, **options):
         replace = options["replace"]
         ignore_missing = options["ignore_missing"]
         routes = options["field_path"]
-        only = _parse_only(options.get("only"))
+        prune = options.get("prune", False)
+        dry_run = options.get("dry_run", False)
         workers = options.get("workers", 1)
+        self.verbosity = options.get("verbosity", 1)
+        if dry_run and not prune:
+            raise CommandError("--dry-run can only be used together with --prune.")
         if workers is None or workers < 1:
             raise CommandError("--workers must be a positive integer.")
+        if prune and (replace or options.get("only") is not None):
+            raise CommandError("--prune cannot be combined with --replace or --only.")
+        only = _parse_only(options.get("only"))
 
         resolved = map(self._resolve_route, routes)
-        if only is not None:
-            # Validate every route before rendering anything.
+        if prune or only is not None:
+            # Validate every route before doing any work.
             resolved = list(resolved)
             for route, _model_class, _field_name, field in resolved:
                 _check_std_image_field(route, field)
-                unknown = set(only) - set(field.variations)
+                unknown = set(only or ()) - set(field.variations)
                 if unknown:
                     raise CommandError(
                         f"Unknown variation(s) {sorted(unknown)} for {route}. "
                         f"Available: {sorted(field.variations)}"
                     )
+        if prune:
+            self.prune(resolved, dry_run)
+            return
 
         for route, model_class, field_name, field in resolved:
             queryset = model_class._default_manager.exclude(
@@ -107,6 +144,40 @@ class Command(BaseCommand):
         model_class = apps.get_model(app_label, model_name)
         field = model_class._meta.get_field(field_name)
         return route, model_class, field_name, field
+
+    def prune(self, fields, dry_run):
+        """Delete variation files that the selected fields no longer define."""
+        # Built completely before the first delete: a database error aborts the
+        # command while nothing has been removed yet.
+        protected = _collect_protected_names()
+        handled = set()
+        total_files = total_bytes = 0
+        for route, model_class, _field_name, field in fields:
+            field_files = field_bytes = 0
+            for path in _prune_candidates(model_class, field, protected):
+                if path in handled:  # the same file seen through another route
+                    continue
+                handled.add(path)
+                try:
+                    size = field.storage.size(path)
+                except FileNotFoundError:
+                    size = 0
+                if dry_run:
+                    self.stdout.write(f"Would delete: {path} ({size} bytes)")
+                else:
+                    field.storage.delete(path)
+                    if self.verbosity >= 2:
+                        self.stdout.write(f"Deleted: {path}")
+                field_files += 1
+                field_bytes += size
+            self.stdout.write(f"{route}: {field_files} file(s), {field_bytes} byte(s)")
+            total_files += field_files
+            total_bytes += field_bytes
+        verb = "Would delete" if dry_run else "Deleted"
+        self.stdout.write(
+            f"{verb} {total_files} file(s), {total_bytes} byte(s).",
+            self.style.SUCCESS,
+        )
 
     def render(
         self,
@@ -248,3 +319,69 @@ def _parse_only(value):
 def _check_std_image_field(route, field):
     if not isinstance(field, StdImageField):
         raise CommandError(f"{route} is not a StdImageField.")
+
+
+def _original_names(model, attname):
+    """Return the distinct non-empty values of a file field, soft-deleted rows too."""
+    return (
+        model._base_manager.exclude(**{f"{attname}__isnull": True})
+        .exclude(**{attname: ""})
+        .values_list(attname, flat=True)
+        .distinct()
+        .iterator()
+    )
+
+
+def _collect_protected_names():
+    """Return every file name that prune must keep.
+
+    That is the value of every ``FileField`` (and subclasses) of every installed
+    model, plus every variation file that a ``StdImageField`` expects for its
+    values. A file referenced by several fields is protected by all of them.
+    """
+    protected = set()
+    for model in apps.get_models():
+        if model._meta.proxy:
+            continue
+        for field in model._meta.concrete_fields:
+            if not isinstance(field, FileField):
+                continue
+            try:
+                for name in _original_names(model, field.attname):
+                    protected.add(name)
+                    if isinstance(field, StdImageField):
+                        protected.update(
+                            field.attr_class.get_variation_file_name(name, variation)
+                            for variation in field.variations.values()
+                        )
+            except DatabaseError as e:
+                raise CommandError(
+                    f"Cannot read {model._meta.label}.{field.name} ({e}); nothing "
+                    "was deleted. Prune needs every file field of every installed "
+                    "model to be readable."
+                ) from e
+    return protected
+
+
+def _prune_candidates(model, field, protected):
+    """Yield the variation files of the field's originals that are not protected.
+
+    Every directory that holds an original is listed once.
+    """
+    by_dir = defaultdict(set)
+    for name in _original_names(model, field.attname):
+        directory, file_name = os.path.split(name)
+        by_dir[directory].add(os.path.splitext(file_name)[0])
+    for directory in sorted(by_dir):
+        bases = by_dir[directory]
+        try:
+            _dirs, files = field.storage.listdir(directory)
+        except FileNotFoundError:
+            continue
+        for file_name in sorted(files):
+            match = VARIATION_FILE_RE.match(file_name)
+            if not match or match["base"] not in bases:
+                continue
+            path = os.path.join(directory, file_name)
+            if path not in protected:
+                yield path

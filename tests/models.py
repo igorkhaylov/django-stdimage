@@ -274,3 +274,34 @@ class CountingStorageModel(models.Model):
         variations={"a": (100, 75), "b": {"width": 50}, "c": (30, 30, True)},
         storage=counting_storage,
     )
+
+
+class PruneModel(models.Model):
+    """Two fields that may hold the same file, for ``rendervariations --prune``."""
+
+    image = StdImageField(
+        upload_to="prune/",
+        variations={"thumbnail": (100, 75), "small": {"width": 400}},
+        render_variations=False,
+    )
+    other = StdImageField(
+        upload_to="prune/",
+        variations={"large": {"width": 1920}},
+        render_variations=False,
+        blank=True,
+    )
+
+
+class HideAllManager(models.Manager):
+    """A default manager that hides every row, like a soft-delete manager."""
+
+    def get_queryset(self):
+        return super().get_queryset().none()
+
+
+class PruneNeighbourModel(models.Model):
+    """A plain ImageField whose files sit next to PruneModel's files."""
+
+    picture = models.ImageField(upload_to="prune/", blank=True)
+
+    objects = HideAllManager()
