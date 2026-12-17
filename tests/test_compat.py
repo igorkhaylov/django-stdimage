@@ -395,7 +395,12 @@ class TestJSONRoundtrip:
         field = StdImageField(
             upload_to="img/",
             variations={
-                "c": {"width": 64, "format": "png", "kwargs": {"optimize": False}},
+                "c": {
+                    "width": 64,
+                    "format": "png",
+                    "sharpen": {"radius": 0.6, "percent": 60, "threshold": 2},
+                    "kwargs": {"optimize": False},
+                },
                 "d": (32, 32, True),
             },
         )

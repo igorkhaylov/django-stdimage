@@ -234,6 +234,11 @@ def test_jpegfield_rejects_non_jpeg_format():
     ) == ("a/b.v.jpeg")
 
 
+def test_jpegfield_rejects_sharpen():
+    with pytest.raises(ValueError, match="sharpen"):
+        JPEGField(variations={"v": {"width": 10, "sharpen": {"radius": 1}}})
+
+
 class TestCheck:
     @staticmethod
     def errors(field):

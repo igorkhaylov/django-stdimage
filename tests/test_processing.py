@@ -5,7 +5,7 @@ from io import BytesIO
 
 import pytest
 from django.core.files.base import ContentFile
-from PIL import ExifTags, Image, ImageCms, ImageOps, features
+from PIL import ExifTags, Image, ImageCms, ImageFilter, ImageOps, features
 from PIL.JpegImagePlugin import JpegImageFile
 
 import stdimage.models
@@ -330,3 +330,75 @@ class TestSourceCaching:
         assert not getattr(proxy, "file_overwrite", False)
         with pytest.raises(AttributeError):
             proxy.no_such_attribute
+
+
+SHARPEN = {"radius": 0.6, "percent": 60, "threshold": 2}
+
+
+class TestSharpen:
+    def test_sharpen_applied(self):
+        src = encode(pattern_image((600, 400)), "JPEG", quality=90)
+        plain = make_variation({"width": 300})
+        sharpened = make_variation({"width": 300, "sharpen": SHARPEN})
+        assert sharpened["sharpen"] == SHARPEN
+
+        with Image.open(BytesIO(src)) as img:
+            image, save_kwargs = LegacyFile.process_variation(plain, image=img)
+            image = image.filter(ImageFilter.UnsharpMask(**SHARPEN))
+            expected = encode(image, save_kwargs.pop("format"), **save_kwargs)
+        data = render_bytes(StdImageFieldFile, src, sharpened)
+        assert data == expected
+        assert data != render_bytes(StdImageFieldFile, src, plain)
+
+    def test_sharpen_not_applied_without_downscale(self):
+        src = encode(pattern_image((200, 100)), "JPEG")
+        plain = make_variation({"width": 300})
+        sharpened = make_variation({"width": 300, "sharpen": SHARPEN})
+        assert render_bytes(StdImageFieldFile, src, sharpened) == render_bytes(
+            StdImageFieldFile, src, plain
+        )
+
+    def test_sharpen_rgba_alpha_untouched(self):
+        src = encode(pattern_image((600, 400), "RGBA"), "PNG")
+        plain = make_variation({"width": 300, "format": "PNG"})
+        sharpened = make_variation(
+            {"width": 300, "format": "PNG", "sharpen": {"percent": 200}}
+        )
+        a, _ = StdImageFieldFile.process_variation(plain, Image.open(BytesIO(src)))
+        b, _ = StdImageFieldFile.process_variation(sharpened, Image.open(BytesIO(src)))
+        assert b.mode == "RGBA"
+        assert a.getchannel("A").tobytes() == b.getchannel("A").tobytes()
+        assert a.convert("RGB").tobytes() != b.convert("RGB").tobytes()
+
+    @pytest.mark.parametrize("mode", ["P", "L", "LA", "CMYK", "1"])
+    def test_sharpen_any_mode(self, mode):
+        src_format = "JPEG" if mode in ("L", "CMYK") else "PNG"
+        src = encode(pattern_image((300, 200), mode), src_format)
+        for fmt in ("PNG", "WEBP"):
+            variation = make_variation(
+                {"width": 100, "format": fmt, "sharpen": SHARPEN}
+            )
+            assert opened(render_bytes(StdImageFieldFile, src, variation)).width == 100
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            True,
+            [0.6, 60, 2],
+            {"radius": 1, "sigma": 2},
+            {"radius": True},
+            {"percent": 60.5},
+            {"threshold": "2"},
+            {"radius": "1"},
+        ],
+    )
+    def test_sharpen_validation(self, value):
+        with pytest.raises(ValueError, match="sharpen"):
+            make_variation({"width": 100, "sharpen": value})
+
+    def test_sharpen_accepts_partial_and_none(self):
+        assert make_variation({"width": 1, "sharpen": {}})["sharpen"] == {}
+        assert make_variation({"width": 1, "sharpen": {"radius": 2}})["sharpen"] == {
+            "radius": 2
+        }
+        assert "sharpen" not in make_variation({"width": 1, "sharpen": None})

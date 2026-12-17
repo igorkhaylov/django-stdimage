@@ -15,7 +15,7 @@ from django.db.models.fields.files import (
     ImageFieldFile,
     ImageFileDescriptor,
 )
-from PIL import ExifTags, Image, ImageCms, ImageFile, ImageOps, features
+from PIL import ExifTags, Image, ImageCms, ImageFile, ImageFilter, ImageOps, features
 from PIL.Image import Resampling
 
 from .validators import MinSizeValidator
@@ -85,6 +85,10 @@ CONVERT_TO_SRGB_SETTING = "STDIMAGE_CONVERT_TO_SRGB"
 
 # Every extension a variation file can have.
 VARIATION_EXTENSIONS = frozenset(spec["ext"] for spec in FORMATS.values())
+
+# Keys of the ``sharpen`` variation option (``PIL.ImageFilter.UnsharpMask``).
+SHARPEN_PARAMS = ("radius", "percent", "threshold")
+_SHARPEN_TYPES = {"radius": (int, float), "percent": (int,), "threshold": (int,)}
 
 # Image modes PNG can store as they are.
 _PNG_MODES = frozenset({"1", "L", "LA", "I", "I;16", "P", "RGB", "RGBA"})
@@ -216,6 +220,40 @@ def _convert_to_srgb(image, has_alpha):
     # profileToProfile() stores the sRGB profile in info; it is not needed.
     image.info.pop("icc_profile", None)
     return image
+
+
+def _validate_sharpen(name, value):
+    if not isinstance(value, dict):
+        raise ValueError(
+            f'Variation "{name}": "sharpen" expects a dict with the keys'
+            f" {', '.join(SHARPEN_PARAMS)}, got {type(value).__name__}."
+        )
+    unknown = sorted(set(value) - set(SHARPEN_PARAMS))
+    if unknown:
+        raise ValueError(
+            f'Variation "{name}": unknown "sharpen" key(s) {unknown}.'
+            f" Allowed: {', '.join(SHARPEN_PARAMS)}."
+        )
+    for key, param in value.items():
+        if isinstance(param, bool) or not isinstance(param, _SHARPEN_TYPES[key]):
+            expected = " or ".join(t.__name__ for t in _SHARPEN_TYPES[key])
+            raise ValueError(
+                f'Variation "{name}": "sharpen" {key} expects {expected},'
+                f" got {param!r}."
+            )
+
+
+def _sharpen(image, params, has_alpha):
+    """Apply an unsharp mask to the colour channels; alpha is left untouched."""
+    unsharp_mask = ImageFilter.UnsharpMask(**params)
+    if image.mode not in ("L", "LA", "RGB", "RGBA"):
+        image = image.convert("RGBA" if has_alpha else "RGB")
+    if image.mode in ("LA", "RGBA"):
+        alpha = image.getchannel("A")
+        sharpened = image.convert(image.mode[:-1]).filter(unsharp_mask)
+        sharpened.putalpha(alpha)
+        return sharpened
+    return image.filter(unsharp_mask)
 
 
 def _convert_mode(image, fmt, has_alpha):
@@ -374,7 +412,8 @@ class StdImageFieldFile(ImageFieldFile):
             _draft_for_variation(image, variation, orientation)
             image = ImageOps.exif_transpose(image)
 
-        if cls.is_smaller(image, variation):
+        resized = cls.is_smaller(image, variation)
+        if resized:
             factor = 1
             target_w = variation["width"] or float("inf")
             target_h = variation["height"] or float("inf")
@@ -406,6 +445,11 @@ class StdImageFieldFile(ImageFieldFile):
         has_alpha = _has_alpha(image)
         image = _convert_to_srgb(image, has_alpha)
         image = _convert_mode(image, fmt, has_alpha)
+
+        # Downscaling softens the image; sharpening is only applied after it.
+        sharpen = variation.get("sharpen")
+        if sharpen is not None and resized:
+            image = _sharpen(image, sharpen, has_alpha)
 
         if fmt is None:
             # v1.2.0 behaviour: kwargs["format"] (deprecated) may switch the encoder.
@@ -597,6 +641,11 @@ class StdImageField(ImageField):
                     DeprecationWarning,
                     stacklevel=3,
                 )
+        if "sharpen" in variation:
+            if variation["sharpen"] is None:
+                del variation["sharpen"]
+            else:
+                _validate_sharpen(name, variation["sharpen"])
         self.variations[name] = variation
 
     def set_variations(self, instance=None, **kwargs):
@@ -768,4 +817,9 @@ class JPEGField(StdImageField):
                 f'Variation "{name}": JPEGField variations are always JPEG, got'
                 f' format {variation["format"]!r}. Use StdImageField for other'
                 " formats."
+            )
+        if "sharpen" in variation:
+            raise ValueError(
+                f'Variation "{name}": JPEGField does not support "sharpen". Use'
+                ' StdImageField with "format": "JPEG" instead.'
             )
