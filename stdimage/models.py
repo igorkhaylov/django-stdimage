@@ -632,7 +632,8 @@ class StdImageField(ImageField):
             render_variations (bool, callable):
                 Boolean or callable that returns a boolean. If True, the built-in
                 image render will be used. The callable is called with the keyword
-                arguments ``file_name``, ``variations`` and ``storage`` and must
+                arguments ``file_name``, ``variations`` and ``storage`` (the
+                ``rendervariations`` command also passes ``replace``) and must
                 return a bool: ``True`` lets the built-in render run as well.
                 Default: ``True``
             force_min_size (bool):

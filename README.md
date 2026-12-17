@@ -456,8 +456,10 @@ from stdimage.utils import render_variations
 
 
 @shared_task
-def process_photo_image(file_name, variations, storage):
-    render_variations(file_name, variations, replace=True, storage=storage)
+def process_photo_image(file_name, variations, replace=True):
+    # The storage object cannot travel through Celery's JSON serializer: the task
+    # uses the default storage (import and pass your field's storage if it differs).
+    render_variations(file_name, variations, replace=replace)
     obj = apps.get_model('myapp', 'Photo').objects.get(image=file_name)
     obj.processed = True
     obj.save()
@@ -470,8 +472,8 @@ from stdimage.models import StdImageField
 
 from .tasks import process_photo_image
 
-def image_processor(file_name, variations, storage):
-    process_photo_image.delay(file_name, variations, storage)
+def image_processor(file_name, variations, storage, replace=True, **kwargs):
+    process_photo_image.delay(file_name, variations, replace)
     return False  # prevent default rendering
 
 class AsyncImageModel(models.Model):
@@ -482,6 +484,12 @@ class AsyncImageModel(models.Model):
     )
     processed = models.BooleanField(default=False)  # flag that could be used for view querysets
 ```
+
+The callable is called with the keyword arguments `file_name`, `variations` and
+`storage` when an image is saved, and with `file_name`, `variations`, `replace` and
+`storage` by the [`rendervariations`](#re-rendering-variations) command (which passes
+`replace=False` unless `--replace` is given, and the selected variations with
+`--only`). Accept `replace` with a default (or `**kwargs`) so both callers work.
 
 The `variations` dict only holds plain JSON types (the `format` and `sharpen` keys
 included), so it survives Celery's JSON serializer; `render_variations` reads the

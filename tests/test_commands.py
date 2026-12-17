@@ -1,8 +1,11 @@
 import hashlib
 import os
+import re
 import sys
 import time
 from io import StringIO
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from django.core.management import CommandError, call_command
@@ -711,3 +714,23 @@ class TestPrune:
             call_command(
                 "rendervariations", "tests.PruneNeighbourModel.picture", "--prune"
             )
+
+
+def test_readme_async_example_accepts_command_arguments():
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    source = re.search(
+        r"^def image_processor\(.*?^    return False.*?$", readme, re.M | re.S
+    )[0]
+    queued = []
+    namespace = {
+        "process_photo_image": SimpleNamespace(delay=lambda *a: queued.append(a))
+    }
+    exec(source, namespace)  # nosec B102 - code from the project's own README
+    image_processor = namespace["image_processor"]
+    # On save (StdImageFieldFile.save) and from rendervariations:
+    assert image_processor(file_name="a.jpg", variations={}, storage=None) is False
+    assert (
+        image_processor(file_name="a.jpg", variations={}, replace=False, storage=None)
+        is False
+    )
+    assert len(queued) == 2
