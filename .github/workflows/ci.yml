@@ -95,5 +95,7 @@ jobs:
     - run: python -m pip install -e .[${{ matrix.extra }}]
       if: ${{ matrix.extra }}
     - run: python -m pip install django~=${{ matrix.django-version }}a
+    - run: python -c "from PIL import features; assert features.check('avif'), 'AVIF tests would be skipped'"
+      if: matrix.extra == 'test,progressbar'
     - run: python -m pytest
     - run: codecov
