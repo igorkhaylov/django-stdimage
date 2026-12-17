@@ -15,6 +15,7 @@ from django.core.files.storage import InMemoryStorage
 from django.core.management import call_command
 from django.db.migrations.loader import MigrationLoader
 from django.db.migrations.state import ModelState
+from django.db.migrations.writer import MigrationWriter
 from django.db.models.fields.files import ImageFieldFile
 from PIL import Image
 
@@ -142,6 +143,69 @@ class TestDeconstruct:
                 return name, path, args, {**kwargs, "variations": self._variations}
 
         field = LoudField(upload_to="img/", variations={"a": (10, 10)})
+        assert set(field.clone().variations) == {"a"}
+
+    @pytest.mark.parametrize("remove", ["del", "pop"])
+    def test_subclass_deconstruct_removes_variations(self, remove):
+        # The Django docs pattern for an argument fixed in __init__; it worked with
+        # v1.2.0 and must not raise KeyError in makemigrations/migrate.
+        class AvatarField(StdImageField):
+            def __init__(self, *args, **kwargs):
+                kwargs["variations"] = {"thumb": (64, 64, True)}
+                super().__init__(*args, **kwargs)
+
+            def deconstruct(self):
+                name, path, args, kwargs = super().deconstruct()
+                if remove == "del":
+                    del kwargs["variations"]
+                else:
+                    kwargs.pop("variations")
+                return name, path, args, kwargs
+
+        field = AvatarField(upload_to="avatars/", blank=True)
+        name, path, args, kwargs = field.deconstruct()
+        assert kwargs == {
+            "upload_to": "avatars/",
+            "blank": True,
+            "max_length": 500,
+            "force_min_size": False,
+        }
+        MigrationWriter.serialize(field)
+        assert set(AvatarField(*args, **kwargs).variations) == {"thumb"}
+        assert set(field.clone().variations) == {"thumb"}
+
+    def test_subclass_deconstruct_override_keeps_v120_kwargs(self):
+        class TaggedField(StdImageField):
+            def __init__(self, *args, tag="x", **kwargs):
+                self.tag = tag
+                super().__init__(*args, **kwargs)
+
+            def deconstruct(self):
+                name, path, args, kwargs = super().deconstruct()
+                return name, path, args, {**kwargs, "tag": self.tag}
+
+        variations = {"a": (10, 10)}
+        field = TaggedField(upload_to="img/", variations=variations, tag="y")
+        kwargs = field.deconstruct()[3]
+        assert kwargs["variations"] is variations
+        assert kwargs["tag"] == "y"
+        clone = field.clone()
+        assert set(clone.variations) == {"a"}
+        assert clone.tag == "y"
+
+    def test_subclass_without_deconstruct_override_drops_variations(self):
+        class PlainSubclass(StdImageField):
+            pass
+
+        field = PlainSubclass(upload_to="img/", variations={"a": (10, 10)})
+        assert "variations" not in field.deconstruct()[3]
+        assert set(field.clone().variations) == {"a"}
+
+    def test_jpegfield_deconstruct_has_no_variations(self):
+        field = JPEGField(upload_to="img/", variations={"a": (10, 10)})
+        kwargs = field.deconstruct()[3]
+        assert "variations" not in kwargs
+        assert kwargs["force_min_size"] is False
         assert set(field.clone().variations) == {"a"}
 
     def test_model_state_keeps_variations(self):

@@ -33,7 +33,11 @@ Pillow ≥ 11.3. AVIF is optional.
 - **Variations are no longer written into migrations.** `StdImageField.deconstruct()`
   no longer returns `variations`, so changing `STDIMAGE_DEFAULT_VARIATIONS` or a
   field's variations needs no `AlterField`. Old migrations with `variations=` still
-  load, and `Field.clone()` keeps the field's variations.
+  load, and `Field.clone()` keeps the field's variations. A subclass that overrides
+  `deconstruct()` still receives `variations` from `super().deconstruct()` exactly as
+  with v1.2.0, so overrides that remove them (`del kwargs["variations"]`, the Django
+  docs pattern for arguments fixed in `__init__`) keep working, and overrides that
+  leave them in keep writing them into migrations as before (pop them to stop that).
 - **The source is read once per `render_variations`**, both
   `StdImageFieldFile.render_variations()` and `stdimage.utils.render_variations()`:
   on S3 this is one GET per image instead of one per variation. Nothing is read when
@@ -125,8 +129,9 @@ These only affect code that goes beyond the documented API or opts into the new 
 
 ### Decisions
 
-- `deconstruct()` drops `variations` unconditionally (no
-  `STDIMAGE_VARIATIONS_IN_MIGRATIONS` setting); `clone()` keeps them.
+- `StdImageField.deconstruct()` and `JPEGField.deconstruct()` drop `variations` (no
+  `STDIMAGE_VARIATIONS_IN_MIGRATIONS` setting); a subclass that overrides
+  `deconstruct()` gets them from `super()` as in v1.2.0; `clone()` keeps them.
 - Pruning is a `rendervariations --prune` flag, not a separate command.
 - ICC → sRGB conversion is on by default, with `STDIMAGE_CONVERT_TO_SRGB` to turn it
   off.

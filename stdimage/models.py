@@ -729,8 +729,15 @@ class StdImageField(ImageField):
         # Variations do not change the schema (the column only stores the original's
         # path), so they are not written into migrations. Old migrations that pass
         # ``variations=`` still load: the constructor keeps accepting it.
+        #
+        # A subclass that overrides deconstruct() was written against v1.2.0, which
+        # always returned ``variations``: such overrides often remove them (``del
+        # kwargs["variations"]``, the pattern from the Django docs for arguments set
+        # in __init__), so they keep getting them, exactly as before.
         name, path, args, kwargs = super().deconstruct()
         kwargs.pop("variations", None)
+        if type(self).deconstruct is not StdImageField.deconstruct:
+            kwargs["variations"] = self._variations
         return name, path, args, {**kwargs, "force_min_size": self.force_min_size}
 
     def check(self, **kwargs):
@@ -762,9 +769,9 @@ class StdImageField(ImageField):
     def clone(self):
         """Return an uninitialized copy of the field that keeps its variations.
 
-        ``Field.clone()`` rebuilds the field from ``deconstruct()``, which no
-        longer carries ``variations``; without this the copy would silently fall
-        back to the default variation set.
+        ``Field.clone()`` rebuilds the field from ``deconstruct()``, which does not
+        carry ``variations`` (unless a subclass overrides it); without this the
+        copy would silently fall back to the default variation set.
         """
         name, path, args, kwargs = self.deconstruct()
         if "variations" in kwargs:  # a subclass put them back into deconstruct()

@@ -158,6 +158,9 @@ are **not** written into migrations (they do not change the database schema: the
 column only stores the path of the original), so changing the setting or a field's
 `variations` never needs `makemigrations`. Existing files need
 [`rendervariations`](#re-rendering-variations) to produce the new sizes.
+A field subclass that overrides `deconstruct()` still finds `variations` in the
+kwargs returned by `super().deconstruct()`, as in v1.2.0: remove them there
+(`kwargs.pop("variations")`) to keep them out of its migrations.
 
 > **Historical models.** Old migrations that pass `variations=` to the field still load.
 > A field added in a migration created with v1.3.0 or later has no `variations=` in
