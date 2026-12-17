@@ -7,7 +7,7 @@ from io import BytesIO
 from django.conf import settings
 from django.core import checks
 from django.core.exceptions import ImproperlyConfigured
-from django.core.files.base import ContentFile
+from django.core.files.base import ContentFile, File
 from django.core.files.storage import default_storage
 from django.db.models import signals
 from django.db.models.fields.files import (
@@ -308,6 +308,7 @@ class SourceCachingStorage:
         self._storage = storage
         self._file_name = file_name
         self._content = None
+        self._source_name = file_name
 
     def open(self, name, mode="rb"):
         if name != self._file_name or mode != "rb":
@@ -315,7 +316,10 @@ class SourceCachingStorage:
         if self._content is None:
             with self._storage.open(name, mode) as f:
                 self._content = f.read()
-        return ContentFile(self._content, name=name)
+                self._source_name = getattr(f, "name", None) or name
+        # Named like the file the storage returns (e.g. the absolute path on a
+        # FileSystemStorage), so "cannot identify image file <File: ...>" names it.
+        return File(BytesIO(self._content), name=self._source_name)
 
     def __getattr__(self, attr):
         try:

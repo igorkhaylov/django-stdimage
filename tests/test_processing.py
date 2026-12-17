@@ -5,7 +5,15 @@ from io import BytesIO
 
 import pytest
 from django.core.files.base import ContentFile
-from PIL import ExifTags, Image, ImageCms, ImageFilter, ImageOps, features
+from PIL import (
+    ExifTags,
+    Image,
+    ImageCms,
+    ImageFilter,
+    ImageOps,
+    UnidentifiedImageError,
+    features,
+)
 from PIL.JpegImagePlugin import JpegImageFile
 
 import stdimage.models
@@ -315,6 +323,24 @@ class TestSourceCaching:
     def test_missing_source_raises_file_not_found(self, storage):
         with pytest.raises(FileNotFoundError):
             utils.render_variations("src/missing.jpg", self.VARIATIONS, True, storage)
+
+    def test_corrupt_source_error_names_the_file(self, storage):
+        storage.save("src/broken.jpg", ContentFile(b"<html>not an image</html>"))
+        # As with v1.2.0: Pillow's message shows the file the storage opened.
+        expected = (
+            f"cannot identify image file <File: {storage.path('src/broken.jpg')}>"
+        )
+        with pytest.raises(UnidentifiedImageError) as exc_info:
+            utils.render_variations("src/broken.jpg", self.VARIATIONS, True, storage)
+        assert str(exc_info.value) == expected
+
+    def test_cached_file_named_like_the_storage_file(self, storage):
+        proxy = SourceCachingStorage(storage, "src/a.jpg")
+        with storage.open("src/a.jpg") as direct, proxy.open("src/a.jpg") as cached:
+            assert repr(cached) == repr(direct)
+            assert cached.size == direct.size
+        with proxy.open("src/a.jpg") as again:
+            assert again.name == storage.path("src/a.jpg")
 
     def test_proxy_passes_other_calls_through(self, storage):
         proxy = SourceCachingStorage(storage, "src/a.jpg")
