@@ -11,6 +11,8 @@ from stdimage.models import StdImageFieldFile
 from stdimage.utils import render_variations
 from stdimage.validators import MaxSizeValidator, MinSizeValidator
 
+from .storage import CountingFileSystemStorage
+
 upload_to = "img/"
 
 
@@ -258,4 +260,17 @@ class FormatsModel(models.Model):
             "png": {"width": 40, "format": "PNG"},
         },
         render_variations=False,
+    )
+
+
+counting_storage = CountingFileSystemStorage()
+
+
+class CountingStorageModel(models.Model):
+    """Three variations on a storage that counts open() calls."""
+
+    image = StdImageField(
+        upload_to=upload_to,
+        variations={"a": (100, 75), "b": {"width": 50}, "c": (30, 30, True)},
+        storage=counting_storage,
     )

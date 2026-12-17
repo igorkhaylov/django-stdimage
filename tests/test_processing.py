@@ -4,11 +4,13 @@ import logging
 from io import BytesIO
 
 import pytest
+from django.core.files.base import ContentFile
 from PIL import ExifTags, Image, ImageCms, ImageOps, features
 from PIL.JpegImagePlugin import JpegImageFile
 
 import stdimage.models
-from stdimage.models import StdImageFieldFile
+from stdimage import utils
+from stdimage.models import SourceCachingStorage, StdImageFieldFile
 
 from .images import (
     encode,
@@ -21,6 +23,8 @@ from .images import (
     swapped_rgb_icc,
 )
 from .legacy_v120 import LegacyFile, legacy_render
+from .models import CountingStorageModel
+from .storage import CountingFileSystemStorage
 
 
 def opened(data):
@@ -264,3 +268,65 @@ class TestSRGB:
         assert "xmp" not in result.info
         assert "XML:com.adobe.xmp" not in result.info
         assert dict(result.getexif()) == {}
+
+
+class TestSourceCaching:
+    VARIATIONS = {
+        "a": make_variation((100, 75), "a"),
+        "b": make_variation({"width": 50}, "b"),
+        "c": make_variation((30, 30, True), "c"),
+    }
+
+    @pytest.fixture
+    def storage(self, tmp_path):
+        storage = CountingFileSystemStorage(location=tmp_path)
+        storage.save("src/a.jpg", ContentFile(jpeg_with((400, 300))))
+        storage.reset()
+        return storage
+
+    def test_source_read_once(self, storage):
+        utils.render_variations("src/a.jpg", self.VARIATIONS, True, storage)
+        assert storage.open_count("src/a.jpg") == 1
+        for variation in self.VARIATIONS.values():
+            name = StdImageFieldFile.get_variation_file_name("src/a.jpg", variation)
+            with storage.open(name) as f:
+                cached = f.read()
+            assert cached == render_bytes(
+                StdImageFieldFile, jpeg_with((400, 300)), variation
+            )
+
+    @pytest.mark.django_db
+    def test_instance_render_variations_reads_once(
+        self, image_upload_file, clean_media
+    ):
+        obj = CountingStorageModel.objects.create(image=image_upload_file)
+        storage = obj.image.storage
+        assert storage.open_count(obj.image.name) == 1  # rendered on save
+        storage.reset()
+        obj.image.render_variations(replace=True)
+        assert storage.open_count(obj.image.name) == 1
+
+    def test_no_open_when_all_exist(self, storage):
+        utils.render_variations("src/a.jpg", self.VARIATIONS, True, storage)
+        storage.reset()
+        utils.render_variations("src/a.jpg", self.VARIATIONS, False, storage)
+        assert storage.opened == []
+
+    def test_missing_source_raises_file_not_found(self, storage):
+        with pytest.raises(FileNotFoundError):
+            utils.render_variations("src/missing.jpg", self.VARIATIONS, True, storage)
+
+    def test_proxy_passes_other_calls_through(self, storage):
+        proxy = SourceCachingStorage(storage, "src/a.jpg")
+        with proxy.open("src/a.jpg") as first:
+            first.read()
+        with proxy.open("src/a.jpg") as second:
+            assert second.read()[:2] == b"\xff\xd8"  # a fresh file object
+        assert storage.open_count("src/a.jpg") == 1
+        proxy.open("src/a.jpg", "r+b").close()
+        assert storage.open_count("src/a.jpg") == 2
+        assert proxy.exists("src/a.jpg")
+        assert proxy.location == storage.location
+        assert not getattr(proxy, "file_overwrite", False)
+        with pytest.raises(AttributeError):
+            proxy.no_such_attribute

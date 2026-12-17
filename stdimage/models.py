@@ -255,6 +255,38 @@ def get_default_variations():
     return configured
 
 
+class SourceCachingStorage:
+    """Proxy a storage and read one source file at most once.
+
+    ``open(file_name)`` reads the source from the real storage on first use (so
+    nothing is downloaded when every variation already exists and is skipped)
+    and then returns a fresh in-memory file per call. Every other call (``exists``,
+    ``save``, ``delete``, other names or modes, attributes) goes to the wrapped
+    storage. Used by ``render_variations`` so that N variations cost one read of
+    the original instead of N.
+    """
+
+    def __init__(self, storage, file_name):
+        self._storage = storage
+        self._file_name = file_name
+        self._content = None
+
+    def open(self, name, mode="rb"):
+        if name != self._file_name or mode != "rb":
+            return self._storage.open(name, mode)
+        if self._content is None:
+            with self._storage.open(name, mode) as f:
+                self._content = f.read()
+        return ContentFile(self._content, name=name)
+
+    def __getattr__(self, attr):
+        try:
+            storage = self.__dict__["_storage"]
+        except KeyError:
+            raise AttributeError(attr) from None
+        return getattr(storage, attr)
+
+
 class StdImageFileDescriptor(ImageFileDescriptor):
     """The variation property of the field is accessible in instance cases."""
 
@@ -298,8 +330,9 @@ class StdImageFieldFile(ImageFieldFile):
 
     def render_variations(self, replace=True):
         """Render all image variations and saves them to the storage."""
-        for _, variation in self.field.variations.items():
-            self.render_variation(self.name, variation, replace, self.storage)
+        storage = SourceCachingStorage(self.storage, self.name)
+        for variation in self.field.variations.values():
+            self.render_variation(self.name, variation, replace, storage)
 
     @classmethod
     def render_variation(
