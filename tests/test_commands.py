@@ -7,6 +7,7 @@ from io import StringIO
 import pytest
 from django.core.management import CommandError, call_command
 from django.db import DatabaseError
+from PIL import Image
 
 from stdimage import StdImageField
 from stdimage.management.commands import rendervariations as command
@@ -14,6 +15,7 @@ from stdimage.models import StdImageFieldFile
 from tests.models import (
     CustomRenderVariationsModel,
     FormatsModel,
+    JPEGModel,
     MyStorageModel,
     PruneModel,
     PruneNeighbourModel,
@@ -155,6 +157,30 @@ class TestRenderVariations:
         with open(file_path, "rb") as f:
             after = hashlib.md5(f.read()).hexdigest()
         assert before == after
+
+    @pytest.mark.parametrize("workers", [1, 2])
+    def test_render_variations_callable_keeps_field_class(
+        self, image_upload_file, clean_media, monkeypatch, workers
+    ):
+        obj = JPEGModel.objects.create(image=image_upload_file)
+        expected = sorted(os.listdir(os.path.join(clean_media, "img")))
+        assert expected == ["image.full.jpeg", "image.jpg", "image.thumbnail.jpeg"]
+        obj.image.delete_variations()
+        calls = []
+
+        def render_variations(**kwargs):
+            calls.append(kwargs)
+            return True  # let the built-in render run as well
+
+        field = JPEGModel._meta.get_field("image")
+        monkeypatch.setattr(field, "render_variations", render_variations)
+        call_command("rendervariations", "tests.JPEGModel.image", workers=workers)
+        assert sorted(os.listdir(os.path.join(clean_media, "img"))) == expected
+        with open(obj.image.thumbnail.path, "rb") as f:
+            assert Image.open(f).format == "JPEG"
+        assert [sorted(kwargs) for kwargs in calls] == [
+            ["file_name", "replace", "storage", "variations"]
+        ]
 
     def test_output_without_progressbar(self, image_upload_file, no_progressbar):
         objs = [

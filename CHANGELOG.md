@@ -63,6 +63,10 @@ git+...@v1.3.0` over v1.2.0 really replaces the code; lock files show `6.2.0`.
   `post_delete` with `delete_orphans=True` on a row without an image).
 - `force_min_size=True` no longer raises `TypeError` with width-only variations (the
   built-in set included). A missing width or height does not constrain that axis.
+- `rendervariations` on a field with a `render_variations` callable that returns
+  `True` rendered with `StdImageFieldFile` instead of the field's file class, so a
+  `JPEGField` (or a subclass with its own names) got `.webp` WebP files there. The
+  callable still receives `file_name`, `variations`, `replace` and `storage`.
 - `StdImageField` docstrings describe the real `render_variations` callable arguments,
   `force_min_size` and the variation keys.
 - Tests: settings use `STORAGES` (Django 5.1 removed `DEFAULT_FILE_STORAGE`); the

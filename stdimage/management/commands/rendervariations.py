@@ -246,8 +246,11 @@ def render_field_variations(kwargs):
     do_render = kwargs.pop("do_render")
     try:
         if callable(do_render):
-            kwargs.pop("field_class")
-            do_render = do_render(**kwargs)
+            # The callable gets the v1.2.0 arguments (file_name, variations, replace,
+            # storage); the render below still uses the field's own file class.
+            do_render = do_render(
+                **{key: value for key, value in kwargs.items() if key != "field_class"}
+            )
         if do_render:
             render_variations(**kwargs)
     except FileNotFoundError as e:
