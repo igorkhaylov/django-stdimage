@@ -819,6 +819,12 @@ class StdImageField(ImageField):
             return self.__class__(*args, **kwargs)
 
 
+def _without_format_and_sharpen(params):
+    if isinstance(params, dict) and ("format" in params or "sharpen" in params):
+        return {k: v for k, v in params.items() if k not in ("format", "sharpen")}
+    return params
+
+
 class JPEGFieldFile(StdImageFieldFile):
     @classmethod
     def get_variation_name(cls, file_name, variation_name, *, ext="jpeg"):
@@ -872,6 +878,18 @@ class JPEGFieldFile(StdImageFieldFile):
 
 class JPEGField(StdImageField):
     attr_class = JPEGFieldFile
+
+    def __init__(self, verbose_name=None, name=None, variations=None, *args, **kwargs):
+        if variations is None:
+            # JPEGField always writes JPEG, as in v1.2.0 (which ignored "format").
+            # The project-wide defaults are written for StdImageField and may use
+            # other formats or "sharpen": those keys are dropped here, while the
+            # same keys passed explicitly to a JPEGField raise.
+            variations = {
+                variation_name: _without_format_and_sharpen(params)
+                for variation_name, params in get_default_variations().items()
+            }
+        super().__init__(verbose_name, name, variations, *args, **kwargs)
 
     def add_variation(self, name, params):
         super().add_variation(name, params)

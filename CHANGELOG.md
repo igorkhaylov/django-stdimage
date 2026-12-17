@@ -87,7 +87,9 @@ v1.2.0 code).
   keep the profile again). Without littlecms in Pillow the conversion is skipped with a
   log warning. sRGB is recognised by the profile description containing "sRGB".
 - **`JPEGField` is unchanged**: no EXIF, sRGB or sharpen changes, byte-identical output.
-  Its variations may only set `"format": "JPEG"` and cannot use `sharpen`.
+  Its variations may only set `"format": "JPEG"` and cannot use `sharpen`. A
+  `JPEGField` declared without `variations=` takes `STDIMAGE_DEFAULT_VARIATIONS`
+  without their `format` and `sharpen` keys (it always writes JPEG, as before).
 
 ### Deprecations
 

@@ -392,3 +392,34 @@ def test_avif_source_upload_renders(clean_media):
     assert obj.image.card.name == "img/pic.card.avif"
     assert os.path.exists(obj.image.card.path)
     assert obj.image.card.width == 64
+
+
+def test_jpegfield_with_default_variations_drops_format_and_sharpen(settings):
+    defaults = {
+        "small": {"width": 400, "format": "WEBP", "kwargs": {"quality": 80}},
+        "card": {"width": 640, "format": "AVIF", "sharpen": {"radius": 0.6}},
+        "jpeg": {"width": 300, "format": "JPEG"},
+        "thumb": (100, 100, True),
+    }
+    snapshot = {
+        name: dict(v) if isinstance(v, dict) else v for name, v in defaults.items()
+    }
+    settings.STDIMAGE_DEFAULT_VARIATIONS = defaults
+    field = JPEGField(upload_to="img/")
+    assert defaults == snapshot  # the setting is not mutated
+    assert set(field.variations) == {"small", "card", "jpeg", "thumb"}
+    for variation in field.variations.values():
+        assert "format" not in variation
+        assert "sharpen" not in variation
+    assert field.variations["small"]["kwargs"] == {"quality": 80}
+    assert field.variations["card"]["width"] == 640
+    assert field.attr_class.get_variation_file_name(
+        "a/b.png", field.variations["card"]
+    ) == ("a/b.card.jpeg")
+    # The same settings still apply as they are to StdImageField.
+    assert StdImageField(upload_to="img/").variations["card"]["format"] == "AVIF"
+    # Positional arguments keep their v1.2.0 meaning.
+    positional = JPEGField("Photo", "photo", {"v": (10, 10)}, False, True)
+    assert set(positional.variations) == {"v"}
+    assert positional.render_variations is False
+    assert positional.force_min_size is True

@@ -268,7 +268,8 @@ class MyModel(models.Model):
 `JPEGField` is identical to `StdImageField` but converts all images to JPEG format regardless of the original file type.
 Its output is unchanged in v1.3.0: it gets none of the format, EXIF, sRGB or sharpen
 changes described below. A `JPEGField` variation may only set `"format": "JPEG"` and
-cannot use `sharpen`.
+cannot use `sharpen`; a `JPEGField` without `variations=` uses the default variations
+with their `format` and `sharpen` keys left out.
 
 ### Output formats
 
