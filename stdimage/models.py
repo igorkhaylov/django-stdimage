@@ -15,7 +15,7 @@ from django.db.models.fields.files import (
     ImageFieldFile,
     ImageFileDescriptor,
 )
-from PIL import ExifTags, Image, ImageFile, ImageOps, features
+from PIL import ExifTags, Image, ImageCms, ImageFile, ImageOps, features
 from PIL.Image import Resampling
 
 from .validators import MinSizeValidator
@@ -78,6 +78,10 @@ FORMATS = {
         "save_kwargs": {"optimize": True},
     },
 }
+
+# Name of the Django setting that turns the conversion of ICC-profiled images to
+# sRGB on or off (default: on). Read at render time.
+CONVERT_TO_SRGB_SETTING = "STDIMAGE_CONVERT_TO_SRGB"
 
 # Every extension a variation file can have.
 VARIATION_EXTENSIONS = frozenset(spec["ext"] for spec in FORMATS.values())
@@ -157,6 +161,61 @@ def _draft_for_variation(image, variation, orientation):
     if swap:
         hint = hint[::-1]
     image.draft(None, hint)
+
+
+_lcms_warned = False
+
+
+def _warn_no_lcms_once():
+    global _lcms_warned
+    if not _lcms_warned:
+        _lcms_warned = True
+        logger.warning(
+            "Pillow is built without littlecms2: images with an ICC profile are not"
+            " converted to sRGB (set %s = False to silence this warning).",
+            CONVERT_TO_SRGB_SETTING,
+        )
+
+
+def _convert_to_srgb(image, has_alpha):
+    """Convert an image with a non-sRGB ICC profile to sRGB and drop the profile.
+
+    WebP and JPEG output never carried the profile (their encoders only take it as
+    a save argument), AVIF and PNG did, so the same source rendered differently per
+    format. After this every format gets the same sRGB pixels and no profile.
+    """
+    icc = image.info.get("icc_profile")
+    if not icc or not getattr(settings, CONVERT_TO_SRGB_SETTING, True):
+        return image
+    if not features.check("littlecms2"):
+        _warn_no_lcms_once()
+        return image
+    try:
+        source_profile = ImageCms.ImageCmsProfile(BytesIO(icc))
+        description = ImageCms.getProfileDescription(source_profile) or ""
+    except (OSError, ImageCms.PyCMSError) as exc:
+        logger.warning("Ignoring an unreadable ICC profile: %s", exc)
+        return image
+    if "srgb" in description.lower():
+        # The pixels already are sRGB: only the (redundant) profile goes.
+        image.info.pop("icc_profile", None)
+        return image
+    if image.mode not in ("RGB", "RGBA", "CMYK", "L"):
+        image = image.convert("RGBA" if has_alpha else "RGB")
+    output_mode = "RGBA" if image.mode == "RGBA" else "RGB"
+    try:
+        image = ImageCms.profileToProfile(
+            image,
+            source_profile,
+            ImageCms.createProfile("sRGB"),
+            outputMode=output_mode,
+        )
+    except (ImageCms.PyCMSError, OSError, ValueError) as exc:
+        logger.warning("Could not convert the image to sRGB: %s", exc)
+        return image
+    # profileToProfile() stores the sRGB profile in info; it is not needed.
+    image.info.pop("icc_profile", None)
+    return image
 
 
 def _convert_mode(image, fmt, has_alpha):
@@ -312,6 +371,7 @@ class StdImageFieldFile(ImageFieldFile):
             image = ImageOps.exif_transpose(image)
 
         has_alpha = _has_alpha(image)
+        image = _convert_to_srgb(image, has_alpha)
         image = _convert_mode(image, fmt, has_alpha)
 
         if fmt is None:

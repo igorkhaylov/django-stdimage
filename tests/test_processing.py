@@ -1,11 +1,13 @@
 """Image processing fixes: EXIF orientation, colour profiles, sharpening, caching."""
 
+import logging
 from io import BytesIO
 
 import pytest
-from PIL import Image, ImageOps
+from PIL import ExifTags, Image, ImageCms, ImageOps, features
 from PIL.JpegImagePlugin import JpegImageFile
 
+import stdimage.models
 from stdimage.models import StdImageFieldFile
 
 from .images import (
@@ -15,6 +17,8 @@ from .images import (
     pattern_image,
     quadrant_image,
     render_bytes,
+    srgb_icc,
+    swapped_rgb_icc,
 )
 from .legacy_v120 import LegacyFile, legacy_render
 
@@ -114,3 +118,149 @@ def jpeg_exif(orientation):
     exif = Image.Exif()
     exif[0x0112] = orientation
     return exif.tobytes()
+
+
+needs_avif = pytest.mark.skipif(
+    not features.check("avif"), reason="Pillow has no AVIF support"
+)
+RED = (200, 10, 30)
+
+
+def swapped(colour, mode="RGB"):
+    """Return ``colour`` converted from the swapped-primaries profile to sRGB."""
+    source = ImageCms.ImageCmsProfile(BytesIO(swapped_rgb_icc()))
+    image = Image.new(mode, (1, 1), colour)
+    return ImageCms.profileToProfile(
+        image, source, ImageCms.createProfile("sRGB"), outputMode=mode
+    ).getpixel((0, 0))
+
+
+def flat_icc_png(icc, colour=RED, mode="RGB", size=(200, 100)):
+    return encode(Image.new(mode, size, colour), "PNG", icc_profile=icc)
+
+
+class TestSRGB:
+    def test_swapped_profile_helper(self):
+        assert close(swapped(RED), (10, 200, 30), tolerance=3)
+
+    @pytest.mark.parametrize("params", [{"width": 64}, {"width": 400}])
+    def test_non_srgb_icc_converted(self, params):
+        src = jpeg_with(
+            (200, 100), icc=swapped_rgb_icc(), image=Image.new("RGB", (200, 100), RED)
+        )
+        decoded = Image.open(BytesIO(src)).convert("RGB").getpixel((50, 50))
+        image, _ = StdImageFieldFile.process_variation(
+            make_variation(params), Image.open(BytesIO(src))
+        )
+        assert "icc_profile" not in image.info
+        assert image.getpixel((10, 10)) == swapped(decoded)
+
+        webp = opened(render_bytes(StdImageFieldFile, src, make_variation(params)))
+        assert "icc_profile" not in webp.info
+        assert close(webp.getpixel((10, 10)), (10, 200, 30), tolerance=6)
+
+    @pytest.mark.parametrize("fmt", ["PNG", "JPEG", "WEBP"])
+    def test_non_srgb_icc_formats(self, fmt):
+        src = flat_icc_png(swapped_rgb_icc())
+        result = render_image(src, {"width": 50, "format": fmt})
+        assert "icc_profile" not in result.info
+        assert close(result.getpixel((10, 10)), swapped(RED), tolerance=4)
+
+    @needs_avif
+    def test_non_srgb_icc_avif(self):
+        src = flat_icc_png(swapped_rgb_icc())
+        result = render_image(src, {"width": 50, "format": "AVIF"})
+        assert "icc_profile" not in result.info
+        assert close(result.getpixel((10, 10)), swapped(RED), tolerance=6)
+
+    def test_srgb_icc_webp_byte_identical(self):
+        src = jpeg_with((400, 300), icc=srgb_icc())
+        for params in ({"width": 200}, {"width": 200, "format": "WEBP"}, (500, 500)):
+            variation = make_variation(params)
+            assert render_bytes(StdImageFieldFile, src, variation) == legacy_render(
+                LegacyFile, src, make_variation({**variation, "format": None})
+            )
+
+    @needs_avif
+    def test_srgb_icc_dropped_from_avif(self):
+        src = jpeg_with((400, 300), icc=srgb_icc())
+        result = render_image(src, {"width": 200, "format": "AVIF"})
+        assert "icc_profile" not in result.info
+
+    def test_srgb_icc_dropped_from_png(self):
+        src = flat_icc_png(srgb_icc())
+        result = render_image(src, {"width": 50, "format": "PNG"})
+        assert "icc_profile" not in result.info
+        assert result.getpixel((10, 10)) == RED
+
+    def test_setting_off_matches_v120(self, settings):
+        settings.STDIMAGE_CONVERT_TO_SRGB = False
+        src = jpeg_with((400, 300), icc=swapped_rgb_icc())
+        variation = make_variation({"width": 200})
+        assert render_bytes(StdImageFieldFile, src, variation) == legacy_render(
+            LegacyFile, src, variation
+        )
+        png = render_image(
+            flat_icc_png(swapped_rgb_icc()), {"width": 50, "format": "PNG"}
+        )
+        assert png.info["icc_profile"] == swapped_rgb_icc()
+
+    @needs_avif
+    def test_setting_off_avif_keeps_icc(self, settings):
+        settings.STDIMAGE_CONVERT_TO_SRGB = False
+        src = flat_icc_png(swapped_rgb_icc())
+        result = render_image(src, {"width": 50, "format": "AVIF"})
+        assert result.info.get("icc_profile")
+
+    def test_no_lcms_logs_warning(self, monkeypatch, caplog):
+        real_check = features.check
+        monkeypatch.setattr(
+            "PIL.features.check", lambda name: name != "littlecms2" and real_check(name)
+        )
+        monkeypatch.setattr(stdimage.models, "_lcms_warned", False)
+        src = jpeg_with((400, 300), icc=swapped_rgb_icc())
+        variation = make_variation({"width": 200})
+        with caplog.at_level(logging.WARNING, logger="stdimage.models"):
+            data = render_bytes(StdImageFieldFile, src, variation)
+            render_bytes(StdImageFieldFile, src, variation)
+        assert data == legacy_render(LegacyFile, src, variation)
+        warnings = [r for r in caplog.records if "littlecms2" in r.getMessage()]
+        assert len(warnings) == 1
+
+    def test_unreadable_profile_is_ignored(self, caplog):
+        src = flat_icc_png(b"not a profile")
+        with caplog.at_level(logging.WARNING, logger="stdimage.models"):
+            result = render_image(src, {"width": 50})
+        assert close(result.getpixel((10, 10)), RED, tolerance=4)
+        assert any("ICC" in r.getMessage() for r in caplog.records)
+
+    def test_rgba_icc_keeps_alpha(self):
+        source = Image.new("RGBA", (200, 100), RED + (255,))
+        source.paste((0, 0, 0, 0), (0, 0, 100, 100))
+        src = encode(source, "PNG", icc_profile=swapped_rgb_icc())
+        for fmt in ("PNG", "WEBP"):
+            result = render_image(src, {"width": 100, "format": fmt})
+            assert result.mode == "RGBA"
+            assert "icc_profile" not in result.info
+            assert result.getpixel((10, 10))[3] == 0
+            opaque = result.getpixel((90, 25))
+            assert opaque[3] == 255
+            assert close(opaque[:3], swapped(RED), tolerance=4)
+
+    @pytest.mark.parametrize("fmt", ["WEBP", "AVIF", "PNG", "JPEG", None])
+    def test_no_exif_xmp_in_outputs(self, fmt):
+        if fmt == "AVIF" and not features.check("avif"):
+            pytest.skip("Pillow has no AVIF support")
+        exif = Image.Exif()
+        exif[ExifTags.Base.Make] = "Canon"
+        gps = exif.get_ifd(ExifTags.IFD.GPSInfo)
+        gps[ExifTags.GPS.GPSLatitudeRef] = "N"
+        gps[ExifTags.GPS.GPSLatitude] = (39.0, 39.0, 0.0)
+        xmp = b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF/></x:xmpmeta>'
+        src = encode(pattern_image((400, 300)), "JPEG", exif=exif.tobytes(), xmp=xmp)
+        params = {"width": 200} if fmt is None else {"width": 200, "format": fmt}
+        result = render_image(src, params)
+        assert "exif" not in result.info
+        assert "xmp" not in result.info
+        assert "XML:com.adobe.xmp" not in result.info
+        assert dict(result.getexif()) == {}
