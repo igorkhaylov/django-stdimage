@@ -181,12 +181,28 @@ def _warn_no_lcms_once():
         )
 
 
+# Image modes that a profile of each ICC colour space describes.
+_ICC_COLOR_SPACE_MODES = {
+    "RGB": ("RGB", "RGBA"),
+    "GRAY": ("L", "LA"),
+    "CMYK": ("CMYK",),
+}
+
+
+def _drop_icc(image, message, *args):
+    logger.warning(message + " The ICC profile is dropped.", *args)
+    image.info.pop("icc_profile", None)
+    return image
+
+
 def _convert_to_srgb(image, has_alpha):
     """Convert an image with a non-sRGB ICC profile to sRGB and drop the profile.
 
     WebP and JPEG output never carried the profile (their encoders only take it as
     a save argument), AVIF and PNG did, so the same source rendered differently per
-    format. After this every format gets the same sRGB pixels and no profile.
+    format. After this every format gets the same sRGB pixels and no profile. A
+    profile that cannot be applied (unreadable, or for another colour space than
+    the image's) is dropped with a warning: it would contradict the output pixels.
     """
     icc = image.info.get("icc_profile")
     if not icc or not getattr(settings, CONVERT_TO_SRGB_SETTING, True):
@@ -197,29 +213,46 @@ def _convert_to_srgb(image, has_alpha):
     try:
         source_profile = ImageCms.ImageCmsProfile(BytesIO(icc))
         description = ImageCms.getProfileDescription(source_profile) or ""
+        color_space = source_profile.profile.xcolor_space.strip().upper()
     except (OSError, ImageCms.PyCMSError) as exc:
-        logger.warning("Ignoring an unreadable ICC profile: %s", exc)
-        return image
+        return _drop_icc(image, "Ignoring an unreadable ICC profile: %s.", exc)
     if "srgb" in description.lower():
         # The pixels already are sRGB: only the (redundant) profile goes.
         image.info.pop("icc_profile", None)
         return image
-    if image.mode not in ("RGB", "RGBA", "CMYK", "L"):
+    if image.mode not in ("RGB", "RGBA", "CMYK", "L") and not (
+        image.mode == "LA" and color_space == "GRAY"
+    ):
         image = image.convert("RGBA" if has_alpha else "RGB")
-    output_mode = "RGBA" if image.mode == "RGBA" else "RGB"
-    try:
-        image = ImageCms.profileToProfile(
+    if image.mode not in _ICC_COLOR_SPACE_MODES.get(color_space, ()):
+        return _drop_icc(
             image,
+            "Could not convert the image to sRGB: its %s ICC profile does not"
+            " match the image mode %s.",
+            color_space,
+            image.mode,
+        )
+    if image.mode == "LA":
+        # LittleCMS converts gray to RGB but not gray+alpha: convert the gray
+        # channel and put the untouched alpha back.
+        source, alpha, output_mode = image.convert("L"), image.getchannel("A"), "RGB"
+    else:
+        source, alpha = image, None
+        output_mode = "RGBA" if image.mode == "RGBA" else "RGB"
+    try:
+        converted = ImageCms.profileToProfile(
+            source,
             source_profile,
             ImageCms.createProfile("sRGB"),
             outputMode=output_mode,
         )
     except (ImageCms.PyCMSError, OSError, ValueError) as exc:
-        logger.warning("Could not convert the image to sRGB: %s", exc)
-        return image
+        return _drop_icc(image, "Could not convert the image to sRGB: %s.", exc)
+    if alpha is not None:
+        converted.putalpha(alpha)
     # profileToProfile() stores the sRGB profile in info; it is not needed.
-    image.info.pop("icc_profile", None)
-    return image
+    converted.info.pop("icc_profile", None)
+    return converted
 
 
 def _validate_sharpen(name, value):

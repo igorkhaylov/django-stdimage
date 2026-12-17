@@ -79,7 +79,12 @@ v1.2.0 code).
   crop, which differs from what v1.2.0 rendered.
 - **Images with an ICC profile:**
   - a non-sRGB profile (Display P3, Adobe RGB, CMYK, ...) is converted to sRGB pixels;
-  - a grayscale JPEG with a Gray profile now comes out as an sRGB RGB image;
+  - a grayscale image (`L`, or `LA` with its alpha kept) with a Gray profile now
+    comes out as an sRGB RGB(A) image;
+  - a profile that cannot be applied (unreadable, or made for another colour space
+    than the image, e.g. a Gray profile on an RGB image) is dropped with a log
+    warning and the pixels are left as they are, so the output never carries a
+    profile that contradicts its pixels;
   - an sRGB profile is dropped without touching the pixels. WebP and JPEG output never
     carried it; AVIF and PNG output are now slightly smaller.
 

@@ -22,6 +22,7 @@ from stdimage.models import SourceCachingStorage, StdImageFieldFile
 
 from .images import (
     encode,
+    gray_icc,
     jpeg_with,
     make_variation,
     pattern_image,
@@ -243,8 +244,83 @@ class TestSRGB:
         src = flat_icc_png(b"not a profile")
         with caplog.at_level(logging.WARNING, logger="stdimage.models"):
             result = render_image(src, {"width": 50})
+            png = render_image(src, {"width": 50, "format": "PNG"})
         assert close(result.getpixel((10, 10)), RED, tolerance=4)
         assert any("ICC" in r.getMessage() for r in caplog.records)
+        assert png.getpixel((10, 10)) == RED
+        assert "icc_profile" not in png.info
+
+    def test_gray_profile_helper(self):
+        profile = ImageCms.ImageCmsProfile(BytesIO(gray_icc()))
+        assert profile.profile.xcolor_space == "GRAY"
+        assert "srgb" not in ImageCms.getProfileDescription(profile).lower()
+
+    @pytest.mark.parametrize("fmt", ["PNG", "WEBP", "AVIF", None])
+    def test_l_gray_profile_converted(self, fmt):
+        if fmt == "AVIF" and not features.check("avif"):
+            pytest.skip("Pillow has no AVIF support")
+        src = flat_icc_png(gray_icc(), colour=100, mode="L")
+        result = render_image(src, {"width": 50, "format": fmt})
+        assert result.mode == "RGB"
+        assert "icc_profile" not in result.info
+        assert close(result.getpixel((10, 10)), (119, 119, 119), tolerance=3)
+
+    @pytest.mark.parametrize("fmt", ["PNG", "WEBP"])
+    def test_la_gray_profile_converted_keeps_alpha(self, fmt, caplog):
+        source = Image.new("LA", (200, 100), (100, 255))
+        source.paste((0, 0), (0, 0, 100, 100))
+        src = encode(source, "PNG", icc_profile=gray_icc())
+        with caplog.at_level(logging.WARNING, logger="stdimage.models"):
+            result = render_image(src, {"width": 100, "format": fmt})
+        assert not caplog.records
+        assert result.mode == "RGBA"
+        assert "icc_profile" not in result.info
+        assert result.getpixel((10, 10))[3] == 0
+        opaque = result.getpixel((90, 25))
+        assert opaque[3] == 255
+        assert close(opaque[:3], (119, 119, 119), tolerance=3)
+
+    @pytest.mark.parametrize(
+        "mode, colour, icc",
+        [
+            ("RGB", RED, gray_icc()),
+            ("L", 100, swapped_rgb_icc()),
+            ("CMYK", (0, 255, 255, 0), swapped_rgb_icc()),
+        ],
+        ids=["rgb-gray-profile", "l-rgb-profile", "cmyk-rgb-profile"],
+    )
+    def test_profile_for_another_colour_space_is_dropped(
+        self, mode, colour, icc, caplog
+    ):
+        src = encode(
+            Image.new(mode, (200, 100), colour),
+            "JPEG" if mode == "CMYK" else "PNG",
+            icc_profile=icc,
+        )
+        unprofiled = encode(
+            Image.new(mode, (200, 100), colour), "JPEG" if mode == "CMYK" else "PNG"
+        )
+        for fmt in ("PNG", "WEBP"):
+            with caplog.at_level(logging.WARNING, logger="stdimage.models"):
+                result = render_image(src, {"width": 50, "format": fmt})
+            assert "icc_profile" not in result.info
+            assert (
+                result.tobytes()
+                == render_image(unprofiled, {"width": 50, "format": fmt}).tobytes()
+            )
+        assert any("does not match" in r.getMessage() for r in caplog.records)
+
+    def test_failed_conversion_drops_the_profile(self, monkeypatch, caplog):
+        def fail(*args, **kwargs):
+            raise ImageCms.PyCMSError("cannot build transform")
+
+        monkeypatch.setattr(ImageCms, "profileToProfile", fail)
+        src = flat_icc_png(swapped_rgb_icc())
+        with caplog.at_level(logging.WARNING, logger="stdimage.models"):
+            result = render_image(src, {"width": 50, "format": "PNG"})
+        assert result.getpixel((10, 10)) == RED
+        assert "icc_profile" not in result.info
+        assert any("cannot build transform" in r.getMessage() for r in caplog.records)
 
     def test_rgba_icc_keeps_alpha(self):
         source = Image.new("RGBA", (200, 100), RED + (255,))

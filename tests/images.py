@@ -94,6 +94,49 @@ def srgb_icc():
     return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
 
 
+def _s15fixed16(value):
+    return struct.pack(">i", round(value * 65536))
+
+
+def gray_icc(gamma=1.8, description="Gray test"):
+    """Return a minimal ICC v2 Gray profile with a gamma curve.
+
+    lcms maps gray 100 in this profile (gamma 1.8) to about (119, 119, 119) in sRGB.
+    """
+    text = description.encode("ascii") + b"\0"
+    d50 = _s15fixed16(0.9642) + _s15fixed16(1.0) + _s15fixed16(0.8249)
+    tags = [
+        (
+            b"desc",
+            b"desc\0\0\0\0"
+            + struct.pack(">I", len(text))
+            + text
+            + struct.pack(">IIHB", 0, 0, 0, 0)
+            + b"\0" * 67,
+        ),
+        (b"wtpt", b"XYZ \0\0\0\0" + d50),
+        (b"kTRC", b"curv\0\0\0\0" + struct.pack(">IH", 1, round(gamma * 256))),
+        (b"cprt", b"text\0\0\0\0No copyright\0"),
+    ]
+    offset = 128 + 4 + 12 * len(tags)
+    table = data = b""
+    for signature, body in tags:
+        table += struct.pack(">4sII", signature, offset + len(data), len(body))
+        data += body + b"\0" * (-len(body) % 4)
+    header = struct.pack(
+        ">I4sI4s4s4s",
+        offset + len(data),
+        b"lcms",
+        0x02100000,
+        b"mntr",
+        b"GRAY",
+        b"XYZ ",
+    )
+    header += b"\0" * 12 + b"acsp" + b"\0" * 28 + d50
+    header += b"\0" * (128 - len(header))
+    return header + struct.pack(">I", len(tags)) + table + data
+
+
 def _icc_tags(data):
     (count,) = struct.unpack(">I", data[128:132])
     tags = {}
