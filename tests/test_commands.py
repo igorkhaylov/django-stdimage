@@ -333,7 +333,7 @@ class TestWorkers:
     def test_workers_progressbar_counts_rendered_files(
         self, image_upload_file, monkeypatch
     ):
-        import progressbar
+        progressbar = pytest.importorskip("progressbar")
 
         bars = []
 
